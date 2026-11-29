@@ -4429,9 +4429,24 @@ func _ground_hit(screen_pos: Vector2) -> Vector3:
 
 # ── ENDGAME ───────────────────────────────────────────────────
 
+## Points for one battle: kills, waves held, a win bonus and HQ health, scaled by difficulty.
+func _battle_score(victory: bool) -> int:
+	var waves_held := wave_num if victory else maxi(0, wave_num - 1)
+	var pts := kill_count * 10 + waves_held * 100 + (500 if victory else 0) + hq_hp * 2
+	match str(_main().get("difficulty")):
+		"easy": pts = int(pts * 0.75)
+		"hard": pts = int(pts * 1.5)
+	return pts
+
+var _last_score: int = 0
+var _best_score: int = 0
+
 func _save_score(victory: bool) -> void:
 	var mn := _main()
-	var key: String = mn.active_name if not mn.active_name.is_empty() else "%.4f_%.4f" % [float(mn.active_lat), float(mn.active_lon)]
+	_last_score = _battle_score(victory)
+	if _autotest: return   # bot runs must not pollute the player's records
+	# Keyed by lat/lon (the globe list looks scores up this way); name kept for display
+	var key: String = "%.4f_%.4f" % [float(mn.active_lat), float(mn.active_lon)]
 	var scores: Dictionary = {}
 	if FileAccess.file_exists("user://scores.json"):
 		var rf := FileAccess.open("user://scores.json", FileAccess.READ)
@@ -4441,11 +4456,17 @@ func _save_score(victory: bool) -> void:
 				var d = j.get_data()
 				if d is Dictionary: scores = d
 			rf.close()
-	var prev: Dictionary = scores.get(key, {})
+	# Older saves used the city name as the key; fold that entry in once
+	var prev: Dictionary = scores.get(key, scores.get(str(mn.active_name), {}))
+	if scores.has(str(mn.active_name)): scores.erase(str(mn.active_name))
+	_best_score = maxi(int(prev.get("best_score", 0)), _last_score)
 	scores[key] = {
+		"name":       str(mn.active_name),
 		"best_waves": maxi(int(prev.get("best_waves", 0)), wave_num),
 		"kills":      maxi(int(prev.get("kills", 0)), kill_count),
 		"victories":  int(prev.get("victories", 0)) + (1 if victory else 0),
+		"plays":      int(prev.get("plays", 0)) + 1,
+		"best_score": _best_score,
 	}
 	var wf := FileAccess.open("user://scores.json", FileAccess.WRITE)
 	if wf != null:
@@ -4508,6 +4529,8 @@ func _show_endgame(victory: bool) -> void:
 		sub.text       = ("%s\nWave %d / %d reached   Enemy KIA: %d   Defenders lost: %d\nCPs held: %d / %d   Supplies: %d   Time: %d:%02d"
 			% [reason, wave_num, _effective_wave_count(), kill_count, _units_lost,
 			   cp_held, capture_points.size(), supplies, elapsed_min, elapsed_s])
+	var best_txt := "   NEW BEST!" if _last_score >= _best_score and _last_score > 0 else "   (BEST %d)" % _best_score
+	sub.text += "\nSCORE: %d%s" % [_last_score, best_txt]
 
 # ── HUD ───────────────────────────────────────────────────────
 

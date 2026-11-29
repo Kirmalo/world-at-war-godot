@@ -40,6 +40,13 @@ func _ready() -> void:
 	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
 		show_generation()
 		return
+	# Dev: `godot --path . -- --uitest` runs campaign/UI checks and screenshots, then quits
+	if OS.is_debug_build() and "--uitest" in OS.get_cmdline_user_args():
+		_fade.color.a = 0.0
+		var t: Node = load("res://scripts/dev_uitest.gd").new()
+		add_child(t)
+		t.run(self)
+		return
 	show_globe()
 
 # ── NAVIGATION ───────────────────────────────────────────────────────────────
@@ -132,7 +139,9 @@ func _show_campaign_brief_post(victory: bool) -> void:
 			if Campaign.prologue_done:
 				show_campaign_world()
 			else:
-				_show_campaign_brief_pre()
+				_show_campaign_brief_pre(),
+		# Loss only: the story still continues on FALL BACK, but the player may replay
+		(func()->void: _show_campaign_brief_pre()) if not victory else Callable()
 	)
 	_do_transition(node)
 

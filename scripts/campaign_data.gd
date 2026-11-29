@@ -47,7 +47,7 @@ const WORLD_ADJACENCY: Dictionary = {
 	4:  [3],           # Sydney    → Tokyo
 	5:  [1, 2, 9],     # Paris     → Chicago, London, Berlin
 	6:  [3, 7, 10],    # Dubai     → Tokyo, Moscow, Fallujah
-	7:  [8, 9, 11],    # Moscow    → Kyiv, Berlin, Stalingrad
+	7:  [6, 8, 9, 11], # Moscow    → Dubai, Kyiv, Berlin, Stalingrad
 	8:  [7, 9],        # Kyiv      → Moscow, Berlin
 	9:  [2, 5, 7, 8],  # Berlin    → London, Paris, Moscow, Kyiv
 	10: [6, 11],       # Fallujah  → Dubai, Stalingrad
