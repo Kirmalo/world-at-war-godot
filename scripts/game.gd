@@ -85,7 +85,7 @@ var units: Array       = []
 var sel_unit: Unit     = null
 var cur_mode: String   = "none"
 var deploying_kind: String = ""
-var supplies: int      = 300
+var supplies: int      = 400
 var wave_num: int      = 0
 var wave_timer: float  = 50.0
 var _wave_cap: int     = 0    # 0 = full WAVE_DEFS; set from main.campaign_wave_cap
@@ -95,6 +95,14 @@ var kill_count: int    = 0
 var supply_accum: float = 0.0
 var hq_hp: int         = 100
 var hq_hp_max: int     = 100
+# ── Economy tuning ──
+const INCOME_BASE   := 8.0   # supplies/s from HQ logistics
+const INCOME_PER_CP := 5.0   # extra supplies/s per capture point held
+const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20}
+const FINAL_ASSAULT_DELAY := 20.0  # seconds after the last wave timer expires before stragglers rush the HQ
+var _final_assault: bool = false
+var _hq_dmg_accum: float = 0.0   # fractional HQ damage carried between frames
+const HQ_DPS_PER_ENEMY := 4.0     # HQ HP lost per second per enemy inside the HQ zone
 var game_paused: bool  = false
 
 # Pause menu refs (built in code)
@@ -104,8 +112,9 @@ var _pause_panel:    Control     = null
 var _settings_panel: Control     = null
 
 # Camera
-var cam_target: Vector3 = Vector3(HQ_X, 0.0, HQ_Z)
-var cam_zoom: float     = 28.0
+# Open framed on the whole board, nudged toward the HQ (south-east) so the deploy zone is in view
+var cam_target: Vector3 = Vector3(3.0, 0.0, 5.0)
+var cam_zoom: float     = 40.0
 var cam_yaw: float      = 0.0
 var _drag_on: bool      = false
 var _drag_lx: float     = 0.0
@@ -284,6 +293,14 @@ func _build_world() -> void:
 	gnd.set_surface_override_material(0, _ground_mat)
 	gnd.position = Vector3(0.0, -0.06, 0.0)
 	add_child(gnd)
+	var sur_pm := PlaneMesh.new(); sur_pm.size = Vector2(400.0, 400.0)
+	var sur_mat := StandardMaterial3D.new()
+	sur_mat.albedo_color = Color(0.07, 0.09, 0.07)
+	sur_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var surround := MeshInstance3D.new(); surround.mesh = sur_pm
+	surround.set_surface_override_material(0, sur_mat)
+	surround.position = Vector3(0.0, -0.14, 0.0)
+	add_child(surround)
 	# Satellite photo overlay — covers exact play area when image data is available
 	var sat_raw = main.get("sat_image_data")
 	if sat_raw is PackedByteArray and (sat_raw as PackedByteArray).size() > 0:
@@ -479,14 +496,15 @@ func _setup_environment() -> void:
 	env.fog_enabled            = true
 	env.fog_light_color        = fog_col
 	env.fog_density            = fog_density
-	env.fog_aerial_perspective = 0.25
+	env.fog_aerial_perspective = 0.05
 
 	# Volumetric fog — depth, building occlusion, light shaft interaction
-	env.volumetric_fog_enabled    = true
-	env.volumetric_fog_density    = 0.010
+	# Day: off (it washed the board out to grey-white). Dusk/night: thin, for mood.
+	env.volumetric_fog_enabled    = tod != "day"
+	env.volumetric_fog_density    = 0.003
 	env.volumetric_fog_albedo     = vfog_albedo
 	env.volumetric_fog_emission   = vfog_emit
-	env.volumetric_fog_gi_inject  = 0.8
+	env.volumetric_fog_gi_inject  = 0.15
 	env.volumetric_fog_anisotropy = 0.20
 
 	env.ssr_enabled         = true
@@ -550,6 +568,12 @@ func _build_from_grid(grid: Array) -> void:
 						_place_tree(px, pz)
 				TILE_WATER: _place_water(px, pz)
 
+func _on_board(p: Vector3) -> bool:
+	return absf(p.x) <= HALF and absf(p.z) <= HALF
+
+func _clamp_to_board(p: Vector3) -> Vector3:
+	return Vector3(clampf(p.x, -HALF, HALF), p.y, clampf(p.z, -HALF, HALF))
+
 func _build_osm_roads() -> void:
 	var mn  := _main()
 	var roads = mn.get("osm_roads")
@@ -589,12 +613,15 @@ func _build_osm_roads() -> void:
 			if dir.length_squared() < 0.00001: dir = Vector3.RIGHT
 			dir = dir.normalized()
 			var perp := Vector3(-dir.z, 0.0, dir.x) * rw * 0.5
-			all_verts.append(pts[i] + perp)
-			all_verts.append(pts[i] - perp)
+			# Clamp to the board so OSM ways don't spill onto the off-map surround
+			all_verts.append(_clamp_to_board(pts[i] + perp))
+			all_verts.append(_clamp_to_board(pts[i] - perp))
 			all_normals.append(Vector3.UP)
 			all_normals.append(Vector3.UP)
 
 		for i in range(pts.size() - 1):
+			if not _on_board(pts[i]) and not _on_board(pts[i + 1]):
+				continue   # segment entirely off the board
 			var b := base + i * 2
 			all_idx.append(b);     all_idx.append(b + 1); all_idx.append(b + 2)
 			all_idx.append(b + 1); all_idx.append(b + 3); all_idx.append(b + 2)
@@ -1799,7 +1826,7 @@ func _update_capture_points(delta: float) -> void:
 			if float(cp.progress) >= 1.0 and cp.owner != "player":
 				cp.owner = "player"
 				_set_cp_color(cp, Color(0.3,1.0,0.43))
-				_set_status("CAPTURE POINT SECURED! +15 SUPPLIES/s", STATUS_TACTICAL)
+				_set_status("CAPTURE POINT SECURED! +%d SUPPLIES/s" % int(INCOME_PER_CP), STATUS_TACTICAL)
 				Sounds.play("capture", -2.0)
 		elif has_e and not has_p:
 			cp.progress = maxf(0.0, float(cp.progress)-delta/5.0)
@@ -1808,7 +1835,7 @@ func _update_capture_points(delta: float) -> void:
 				_set_cp_color(cp, Color(1.0,0.2,0.15))
 				_set_status("CAPTURE POINT LOST!", STATUS_TACTICAL)
 				Sounds.play("capture_lost", -2.0)
-		if cp.owner == "player": bonus += 15.0
+		if cp.owner == "player": bonus += INCOME_PER_CP
 		# Animate capture ring: scale with progress, pulse when being captured
 		if cp.node:
 			var ring := cp.node.get_node_or_null("Ring") as MeshInstance3D
@@ -1817,7 +1844,7 @@ func _update_capture_points(delta: float) -> void:
 				var s := 0.35 + prog * 0.65
 				ring.scale = Vector3(s, s, s)
 				ring.visible = true
-	supply_accum += delta * (20.0 + bonus)
+	supply_accum += delta * (INCOME_BASE + bonus)
 	if supply_accum >= 1.0:
 		supplies += int(supply_accum)
 		supply_accum = fmod(supply_accum, 1.0)
@@ -2058,11 +2085,23 @@ func _build_unit_mesh(u: Unit, kind: String, team: String) -> void:
 
 	# ── Small always-visible team ring ───────────────────────────
 	var ind_m := TorusMesh.new()
-	ind_m.inner_radius = 0.18; ind_m.outer_radius = 0.22; ind_m.rings = 3; ind_m.ring_segments = 12
+	ind_m.inner_radius = 0.30; ind_m.outer_radius = 0.42; ind_m.rings = 3; ind_m.ring_segments = 16
 	var ind_mat := StandardMaterial3D.new()
-	ind_mat.albedo_color = acc_col
+	ind_mat.albedo_color = Color(acc_col.r, acc_col.g, acc_col.b, 1.0)
 	ind_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	ind_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	ind_mat.disable_fog  = true
+	# Team-colored disc under the unit so friend vs foe reads at any zoom
+	var disc_m := CylinderMesh.new()
+	disc_m.top_radius = 0.34; disc_m.bottom_radius = 0.34; disc_m.height = 0.01; disc_m.radial_segments = 16
+	var disc_mat := StandardMaterial3D.new()
+	disc_mat.albedo_color = Color(acc_col.r, acc_col.g, acc_col.b, 0.35)
+	disc_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	disc_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	disc_mat.disable_fog  = true
+	var disc := MeshInstance3D.new(); disc.mesh = disc_m; disc.name = "TeamDisc"
+	disc.set_surface_override_material(0, disc_mat)
+	disc.position.y = 0.025
+	u.add_child(disc)
 	var ind := MeshInstance3D.new(); ind.mesh = ind_m
 	ind.set_surface_override_material(0, ind_mat)
 	ind.rotation.x = -PI / 2.0; ind.position.y = 0.03
@@ -2075,6 +2114,7 @@ func _build_unit_mesh(u: Unit, kind: String, team: String) -> void:
 	sel_mat.albedo_color = acc_col
 	sel_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	sel_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	sel_mat.disable_fog  = true
 	var sel := MeshInstance3D.new(); sel.mesh = rim_m; sel.name = "SelRing"
 	sel.set_surface_override_material(0, sel_mat)
 	sel.rotation.x = -PI / 2.0; sel.position.y = 0.04; sel.visible = false
@@ -2379,6 +2419,11 @@ func _update_wave(delta: float) -> void:
 		var enemies_left := units.filter(func(u): return (u as Unit) != null and (u as Unit).team == "enemy" and (u as Unit).hp > 0)
 		if enemies_left.is_empty():
 			_show_endgame(true)
+		elif not _final_assault and wave_timer <= -FINAL_ASSAULT_DELAY:
+			# Stragglers dug into bunkers would otherwise stall the last wave forever
+			_final_assault = true
+			_set_status("FINAL ASSAULT — REMAINING ENEMIES ARE RUSHING THE HQ!", STATUS_CRITICAL)
+			Sounds.play("wave_alarm", 0.0)
 
 func _find_road_near(wx: float, wz: float, max_r: int = 5) -> Vector3:
 	var col0 := clampi(int((wx + HALF) / TCELL), 0, TG - 1)
@@ -2445,7 +2490,7 @@ func _launch_wave() -> void:
 			if hp_scale != 1.0:
 				u.hp = maxi(1, int(float(u.hp) * hp_scale))
 				u.hp_max = u.hp
-		_unit_flanks[u] = _rng.randf_range(-0.55, 0.55)
+			_unit_flanks[u] = _rng.randf_range(-0.55, 0.55)
 
 func _wave_spawn_pos(edge: int) -> Vector3:
 	var j: float = (_rng.randf() - 0.5) * 14.0
@@ -2486,7 +2531,10 @@ func _update_units(delta: float) -> void:
 		if unit.team == "enemy":
 			# Enemy units in the player HQ zone damage the HQ
 			if unit.global_position.distance_to(hq_pos) < 3.5:
-				hq_hp = maxi(0, hq_hp - int(5.0 * delta))
+				_hq_dmg_accum += HQ_DPS_PER_ENEMY * delta
+				if _hq_dmg_accum >= 1.0:
+					hq_hp = maxi(0, hq_hp - int(_hq_dmg_accum))
+					_hq_dmg_accum = fmod(_hq_dmg_accum, 1.0)
 				if _hq_alarm_timer <= 0.0:
 					Sounds.play("hq_alarm", -1.0)
 					_hq_alarm_timer = 2.8
@@ -2496,8 +2544,9 @@ func _update_units(delta: float) -> void:
 	for unit in dead:
 		if unit.team == "enemy":
 			kill_count += 1
-			supplies += 10
-			_spawn_kill_popup(unit.global_position)
+			var reward: int = int(KILL_REWARD.get(unit.kind, 10))
+			supplies += reward
+			_spawn_kill_popup(unit.global_position, reward)
 		else:
 			_units_lost += 1
 		if unit.garrisoned:
@@ -2560,23 +2609,32 @@ func _death_effect(unit: Unit) -> void:
 	fade.tween_interval(2.0)
 	fade.tween_property(sil_mat, "albedo_color:a", 0.0, 2.0)
 	fade.tween_callback(sil.queue_free)
-	# Attrition defeat: waves started, no player units, can't afford cheapest
+	# No instant attrition defeat: income keeps flowing and the HQ now takes real
+	# damage, so an empty field is a warning, not a loss.
 	if wave_num > 0 and game_active:
 		var alive := false
 		for au in units:
 			var au_unit := au as Unit
 			if au_unit != null and au_unit.team == "player" and au_unit.hp > 0:
 				alive = true; break
-		if not alive and supplies < 75:
-			_show_endgame(false)
+		if not alive:
+			_set_status("NO DEFENDERS LEFT — DEPLOY REINFORCEMENTS!", STATUS_CRITICAL)
+
+const MAX_BODIES := 40   # oldest bodies are removed beyond this so long/endless runs don't pile up nodes
+var _bodies: Array[Node3D] = []
 
 func _spawn_body(pos: Vector3, team: String) -> void:
+	while _bodies.size() >= MAX_BODIES:
+		var old: Node3D = _bodies.pop_front()
+		if is_instance_valid(old):
+			old.queue_free()
 	var torso_col := Color(0.52, 0.40, 0.28) if team == "player" else Color(0.26, 0.32, 0.20)
 	var head_col  := Color(0.72, 0.58, 0.46)
 	var root := Node3D.new()
 	root.position = Vector3(pos.x, 0.0, pos.z)
 	root.rotation.y = _rng.randf() * TAU
 	add_child(root)
+	_bodies.append(root)
 	var torso := _box(Vector3(0.36, 0.07, 0.68), _mat(torso_col))
 	torso.position = Vector3(0.0, 0.035, 0.0)
 	root.add_child(torso)
@@ -2656,6 +2714,9 @@ func _tick_player(u: Unit, delta: float) -> void:
 		_tick_player_idle(u, delta)
 
 func _tick_enemy(u: Unit, delta: float) -> void:
+	if _final_assault:
+		_tick_enemy_final_assault(u, delta)
+		return
 	# Garrisoned enemies fire from their bunker; exit if critically wounded
 	if u.garrisoned:
 		if u.hp < int(float(u.hp_max) * 0.22):
@@ -2720,6 +2781,23 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 		dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 		dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
 		_move_with_path(u, dest)
+
+## Final assault: leave cover, shoot whatever is in range, otherwise march on the HQ.
+func _tick_enemy_final_assault(u: Unit, delta: float) -> void:
+	if u.garrisoned:
+		_exit_garrison(u)
+		return
+	var t := _nearest_enemy(u, u.attack_range)
+	if t != null and u.fire_timer <= 0.0 and _has_los(u.global_position, t.global_position):
+		_fire(u, t)
+		return
+	if u.state == Unit.State.MOVING:
+		_step_path(u, delta)
+		return
+	var hq := Vector3(HQ_X, 0.0, HQ_Z)
+	if u.global_position.distance_to(hq) > 2.5:
+		var jitter := Vector3(_rng.randf_range(-1.5, 1.5), 0.0, _rng.randf_range(-1.5, 1.5))
+		_move_with_path(u, hq + jitter)
 
 func _pick_enemy_target(u: Unit) -> Unit:
 	var opp_team := "player" if u.team == "enemy" else "enemy"
@@ -3703,7 +3781,7 @@ func _input(event: InputEvent) -> void:
 				if game_paused: _hide_pause()
 				elif game_active: _show_pause()
 				return
-			if not game_paused and game_active and e.keycode == KEY_A:
+			if not game_paused and game_active and e.keycode == KEY_F:
 				if not sel_units.is_empty():
 					cur_mode = "attack_move"
 					_set_status("ATTACK-MOVE — CLICK DESTINATION, ENGAGE ON SIGHT")
@@ -4133,7 +4211,7 @@ func _do_deploy(kind: String, px: float, pz: float) -> void:
 	var cost: int = int(def.cost)
 	if supplies < cost:
 		_set_status("NOT ENOUGH SUPPLIES! NEED %d" % cost); return
-	if Vector2(px,pz).distance_to(Vector2(HQ_X,HQ_Z)) > 8.0:
+	if Vector2(px,pz).distance_to(Vector2(HQ_X,HQ_Z)) > 8.0 or absf(px) > HALF - 0.5 or absf(pz) > HALF - 0.5:
 		_set_status("DEPLOY WITHIN THE GREEN ZONE"); return
 	supplies -= cost
 	spawn_unit(kind, "player", px, pz)
@@ -4562,7 +4640,7 @@ func _update_hud() -> void:
 	var cp_owned := 0
 	for cp in capture_points:
 		if cp.owner == "player": cp_owned += 1
-	var income_rate := 20 + cp_owned * 15
+	var income_rate := int(INCOME_BASE + cp_owned * INCOME_PER_CP)
 	res_label.text = "SUPPLIES: %d  (+%d/s)" % [supplies, income_rate]
 	# Wave timer color coding
 	var t_left := maxi(0, int(wave_timer))
@@ -4969,9 +5047,9 @@ func _close_settings() -> void:
 
 # ── VETERAN / KILL POPUP ──────────────────────────────────────
 
-func _spawn_kill_popup(pos: Vector3) -> void:
+func _spawn_kill_popup(pos: Vector3, reward: int = 0) -> void:
 	var lbl := Label3D.new()
-	lbl.text = "+KIA"
+	lbl.text = "+%d" % reward if reward > 0 else "+KIA"
 	lbl.pixel_size = 0.012
 	lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	lbl.modulate = Color(1.0, 0.28, 0.18)
@@ -5028,6 +5106,9 @@ func _cmd_mortar() -> void:
 	_set_status("MORTAR STRIKE — TAP TARGET  |  PRESS AGAIN TO CANCEL")
 
 func _fire_mortar(pos: Vector3) -> void:
+	if supplies < 60:
+		_mortar_mode = false
+		_set_status("NOT ENOUGH SUPPLIES — MORTAR COSTS 60 SUP"); return
 	supplies -= 60
 	_set_status("MORTAR INCOMING...")
 	var delay := create_tween()
