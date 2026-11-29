@@ -102,7 +102,7 @@ const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20}
 const FINAL_ASSAULT_DELAY := 20.0  # seconds after the last wave timer expires before stragglers rush the HQ
 var _final_assault: bool = false
 var _hq_dmg_accum: float = 0.0   # fractional HQ damage carried between frames
-const HQ_DPS_PER_ENEMY := 4.0     # HQ HP lost per second per enemy inside the HQ zone
+const HQ_DPS_PER_ENEMY := 2.0     # HQ HP lost per second per enemy inside the HQ zone
 var game_paused: bool  = false
 
 # Pause menu refs (built in code)
@@ -379,7 +379,7 @@ func _setup_environment() -> void:
 			sky_top       = Color(0.01, 0.01, 0.05); sky_horizon  = Color(0.02, 0.03, 0.12)
 			gnd_bottom    = Color(0.01, 0.01, 0.02); gnd_horizon  = Color(0.02, 0.02, 0.04)
 			sun_angle_max = 3.0
-			fog_col       = Color(0.03, 0.04, 0.12); fog_density  = 0.012
+			fog_col       = Color(0.03, 0.04, 0.12); fog_density  = 0.004
 			vfog_albedo   = Color(0.08, 0.10, 0.22); vfog_emit    = Color(0.02, 0.02, 0.08) * 0.02
 			exposure      = 0.78;                    tone_white   = 3.0
 			saturation    = 0.55;                    ambient_e    = 0.18
@@ -393,7 +393,7 @@ func _setup_environment() -> void:
 			sky_top       = Color(0.04, 0.06, 0.22); sky_horizon  = Color(0.85, 0.38, 0.08)
 			gnd_bottom    = Color(0.04, 0.02, 0.02); gnd_horizon  = Color(0.35, 0.15, 0.05)
 			sun_angle_max = 12.0
-			fog_col       = Color(0.70, 0.42, 0.20); fog_density  = 0.008
+			fog_col       = Color(0.70, 0.42, 0.20); fog_density  = 0.003
 			vfog_albedo   = Color(0.82, 0.52, 0.20); vfog_emit    = Color(0.55, 0.25, 0.05) * 0.08
 			exposure      = 0.95;                    tone_white   = 6.0
 			saturation    = 0.72;                    ambient_e    = 0.35
@@ -499,8 +499,9 @@ func _setup_environment() -> void:
 	env.fog_aerial_perspective = 0.05
 
 	# Volumetric fog — depth, building occlusion, light shaft interaction
-	# Day: off (it washed the board out to grey-white). Dusk/night: thin, for mood.
-	env.volumetric_fog_enabled    = tod != "day"
+	# Off at every time of day: lit by SDFGI it washed the whole board out
+	# (grey-white by day, orange at dusk). Analytical fog above carries the mood.
+	env.volumetric_fog_enabled    = false
 	env.volumetric_fog_density    = 0.003
 	env.volumetric_fog_albedo     = vfog_albedo
 	env.volumetric_fog_emission   = vfog_emit
@@ -3781,6 +3782,11 @@ func _input(event: InputEvent) -> void:
 				if game_paused: _hide_pause()
 				elif game_active: _show_pause()
 				return
+			# Debug builds only: F9 drops an enemy soldier on the HQ (for testing HQ damage)
+			if OS.is_debug_build() and game_active and e.keycode == KEY_F9:
+				spawn_unit("soldier", "enemy", HQ_X - 1.0, HQ_Z - 1.0)
+				_set_status("DEBUG: ENEMY SPAWNED AT HQ")
+				return
 			if not game_paused and game_active and e.keycode == KEY_F:
 				if not sel_units.is_empty():
 					cur_mode = "attack_move"
@@ -4315,6 +4321,9 @@ func _setup_hud() -> void:
 	for btn in deploy_panel.get_children():
 		if btn is Button and btn.has_meta("kind"):
 			var k: String = str(btn.get_meta("kind"))
+			# Label from UNIT_DEFS so the button can never disagree with the real cost
+			var kd: Dictionary = UNIT_DEFS[k]
+			(btn as Button).text = "%s\n%d SUP" % [kd.name, int(kd.cost)]
 			btn.pressed.connect(func()->void: Sounds.play("click",-6.0); _start_deploy(k))
 	$HUD/UnitInfo/ModeBar/MoveBtn.pressed.connect(func()->void: Sounds.play("click",-8.0); _cmd_move())
 	$HUD/UnitInfo/ModeBar/AtkBtn.pressed.connect(func()->void: Sounds.play("click",-8.0); _cmd_attack())
@@ -4413,6 +4422,7 @@ func _setup_hud() -> void:
 	dz_mat.set_shader_parameter("zone_color", Color(0.30, 1.0, 0.43, 0.22))
 	dz_mat.set_shader_parameter("pulse_speed", 1.8)
 	dz_mat.set_shader_parameter("ring_count",  3.0)
+	dz_mat.set_shader_parameter("board_half",  HALF)
 	_deploy_zone = MeshInstance3D.new()
 	_deploy_zone.mesh = dz_mesh
 	_deploy_zone.set_surface_override_material(0, dz_mat)
@@ -5158,9 +5168,9 @@ func _main() -> Main: return get_tree().root.get_node("Main") as Main
 
 const _TUT_STEPS := [
 	"WELCOME, COMMANDER\n\nThis is YOUR HEADQUARTERS — the white marker in the south-east corner. Protect it at all costs.\n\nEnemies will advance from the north-west. Survive all 5 waves to win.",
-	"SELECTING UNITS\n\nTap any of your units (green figures) to select them. A glowing ring appears beneath the selected unit.\n\nTap additional units to add them to your selection. Tap the ✕ button to deselect.",
-	"MOVING & ATTACKING\n\nWith units selected:\n  • TAP OPEN GROUND  →  move there\n  • TAP AN ENEMY  →  engage immediately\n  • TAP A BUILDING or BUNKER  →  take cover\n\nThe MOVE, ATTACK and HOLD buttons give you explicit control.",
-	"SUPPLIES & DEPLOYMENT\n\nYou earn SUPPLIES over time. Use the DEPLOY buttons to call in reinforcements — each unit type has a different cost and role.\n\nCapture the three CAPTURE POINTS on the map for bonuses and additional cover.",
+	"SELECTING UNITS\n\nTap any of your units (green figures) to select them. A glowing ring appears beneath the selected unit.\n\nTap additional units to add them to your selection. Tap the ✕ button to deselect. On desktop, drag a box to select a group.",
+	"MOVING & ATTACKING\n\nWith units selected:\n  • TAP OPEN GROUND  →  move there\n  • TAP AN ENEMY  →  engage immediately\n  • TAP A BUILDING or BUNKER  →  take cover\n\nThe MOVE, ATTACK and HOLD buttons give you explicit control. Desktop: press F, then click, to attack-move.",
+	"SUPPLIES & DEPLOYMENT\n\nYou earn SUPPLIES over time. Use the DEPLOY buttons to call in reinforcements — each unit type has a different cost and role. The green deploy zone around your HQ appears while a unit button is active.\n\nCapture the three CAPTURE POINTS on the map for bonuses and additional cover.",
 	"GOOD LUCK\n\nWave 1 is incoming. Hold the line — the neighborhood is counting on you.\n\nThis tutorial won't appear again. You can always adjust settings from the pause menu (⏸).",
 ]
 
