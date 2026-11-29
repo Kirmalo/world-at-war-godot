@@ -59,6 +59,7 @@ func _ready() -> void:
 	_setup_time_btns()
 	_setup_endless_btn()
 	_setup_campaign_btn()
+	_setup_scores_btn()
 	# If we arrived here because main.gd wants a campaign city selection,
 	# update the UI to show a campaign-confirm button instead of Generate.
 	if has_meta("campaign_city_select") and bool(get_meta("campaign_city_select")):
@@ -114,7 +115,9 @@ func _populate_list() -> void:
 			var kills: int      = int(sc.get("kills", 0))
 			var wins: int       = int(sc.get("victories", 0))
 			var star := "★" if wins > 0 else "◆"
+			var best_pts: int   = int(sc.get("best_score", 0))
 			label += "  %s W%d | %d KIA" % [star, best_waves, kills]
+			if best_pts > 0: label += " | %d PTS" % best_pts
 		location_list.add_item(label)
 
 func _on_location_selected(idx: int) -> void:
@@ -311,6 +314,105 @@ func _on_generate() -> void:
 		_on_confirm_campaign_city()
 	else:
 		_main().show_generation()
+
+# ── HIGH SCORES ───────────────────────────────────────────────────────────────
+
+func _setup_scores_btn() -> void:
+	var btn := Button.new()
+	btn.name = "ScoresBtn"
+	btn.text = "★  HIGH SCORES"
+	btn.custom_minimum_size = Vector2(0, 40)
+	btn.add_theme_font_size_override("font_size", 18)
+	btn.add_theme_color_override("font_color", Color(0.85, 0.85, 0.55))
+	btn.focus_mode = Control.FOCUS_NONE
+	btn.pressed.connect(func()->void: Sounds.play("click"); _show_high_scores())
+	var vbox := $VBox as VBoxContainer
+	vbox.add_child(btn)
+	vbox.move_child(btn, $VBox/QuitBtn.get_index())   # just above EXIT GAME
+
+## Name for a scores.json key: stored name, else a matching preset, else the raw key.
+func _score_display_name(key: String, sc: Dictionary) -> String:
+	var n := str(sc.get("name", ""))
+	if not n.is_empty(): return n
+	for loc in _locs:
+		if "%.4f_%.4f" % [float(loc.lat), float(loc.lon)] == key: return str(loc.name)
+	return key
+
+func _show_high_scores() -> void:
+	var scores := _load_scores()
+	var rows: Array = []
+	for key in scores:
+		var sc = scores[key]
+		if not sc is Dictionary: continue
+		rows.append({
+			"name":  _score_display_name(str(key), sc),
+			"score": int(sc.get("best_score", 0)),
+			"waves": int(sc.get("best_waves", 0)),
+			"kills": int(sc.get("kills", 0)),
+			"wins":  int(sc.get("victories", 0)),
+		})
+	rows.sort_custom(func(a, b): return int(a.score) > int(b.score) if a.score != b.score else int(a.waves) > int(b.waves))
+
+	var overlay := ColorRect.new()
+	overlay.color = Color(0.02, 0.04, 0.03, 0.985)
+	overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(overlay)
+
+	var box := VBoxContainer.new()
+	box.set_anchors_preset(Control.PRESET_CENTER)
+	box.custom_minimum_size = Vector2(720, 0)
+	box.offset_left = -360; box.offset_right = 360
+	box.offset_top = -300;  box.offset_bottom = 300
+	box.add_theme_constant_override("separation", 10)
+	overlay.add_child(box)
+
+	var title := Label.new()
+	title.text = "HIGH SCORES"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 40)
+	title.add_theme_color_override("font_color", Color(0.30, 1.0, 0.43))
+	box.add_child(title)
+
+	if rows.is_empty():
+		var empty := Label.new()
+		empty.text = "No battles recorded yet.\nPick a city and hold the line."
+		empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		empty.add_theme_font_size_override("font_size", 20)
+		empty.add_theme_color_override("font_color", Color(0.55, 0.68, 0.55))
+		box.add_child(empty)
+	else:
+		var grid := GridContainer.new()
+		grid.columns = 5
+		grid.add_theme_constant_override("h_separation", 40)
+		grid.add_theme_constant_override("v_separation", 8)
+		box.add_child(grid)
+		var add_cell := func(text: String, col: Color, right: bool, expand: bool) -> void:
+			var l := Label.new()
+			l.text = text
+			l.add_theme_font_size_override("font_size", 20)
+			l.add_theme_color_override("font_color", col)
+			l.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT if right else HORIZONTAL_ALIGNMENT_LEFT
+			if expand: l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			grid.add_child(l)
+		var head := Color(0.30, 1.0, 0.43)
+		for h in [["#", false, false], ["BATTLEFIELD", false, true], ["SCORE", true, false], ["BEST WAVE", true, false], ["WINS", true, false]]:
+			add_cell.call(str(h[0]), head, bool(h[1]), bool(h[2]))
+		for i in mini(rows.size(), 15):
+			var r: Dictionary = rows[i]
+			var col := Color(1.0, 0.84, 0.37) if i == 0 else (Color(0.91, 0.91, 0.91) if i < 3 else Color(0.66, 0.72, 0.66))
+			add_cell.call(str(i + 1), col, false, false)
+			add_cell.call(str(r.name), col, false, true)
+			add_cell.call(str(int(r.score)), col, true, false)
+			add_cell.call(str(int(r.waves)), col, true, false)
+			add_cell.call(str(int(r.wins)), col, true, false)
+
+	var close := Button.new()
+	close.text = "CLOSE"
+	close.custom_minimum_size = Vector2(0, 48)
+	close.add_theme_font_size_override("font_size", 20)
+	close.pressed.connect(func()->void: Sounds.play("click"); overlay.queue_free())
+	box.add_child(close)
 
 # ── CAMPAIGN BUTTON + CITY-SELECT MODE ────────────────────────────────────────
 

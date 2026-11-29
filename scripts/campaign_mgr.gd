@@ -161,8 +161,12 @@ func _load_state() -> void:
 	last_victory         = false
 	var mc = d.get("missions_complete", [false, false, false, false, false])
 	missions_complete = mc if mc is Array else [false, false, false, false, false]
+	# JSON turns int keys into strings ("3"); convert back so get_city_stars(3) finds them
 	var ws = d.get("world_stars", {})
-	world_stars = ws if ws is Dictionary else {}
+	world_stars = {}
+	if ws is Dictionary:
+		for k in ws:
+			world_stars[int(str(k))] = int(ws[k])
 	var wu = d.get("world_unlocked", [])
 	if wu is Array and wu.size() == CampaignData.LOCATIONS.size():
 		world_unlocked = wu
