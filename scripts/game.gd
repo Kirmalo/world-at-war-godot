@@ -34,14 +34,15 @@ const UNIT_DEFS := {
 	"e_gren":    {"name":"E.GRENADIER","cost":0,   "hp":90,  "speed":2.1,"range":11.0,"dmg_min":40,"dmg_max":65,"fire_rate":0.5,"desc":""},
 	"e_sniper":  {"name":"E.SNIPER",   "cost":0,   "hp":65,  "speed":1.75,"range":24.0,"dmg_min":75,"dmg_max":105,"fire_rate":0.28,"desc":""},
 	"e_mg":      {"name":"E.MG TEAM", "cost":0,   "hp":95,  "speed":1.55,"range":16.0,"dmg_min":22,"dmg_max":42,"fire_rate":1.1,"desc":""},
+	"e_heavy":   {"name":"E.HEAVY",    "cost":0,   "hp":240, "speed":1.35,"range":10.0,"dmg_min":24,"dmg_max":40,"fire_rate":0.8,"desc":"Body-armoured assault trooper. Small arms barely scratch it."},
 }
 
 const WAVE_DEFS := [
 	["soldier","soldier","soldier","soldier","soldier"],
 	["soldier","soldier","soldier","e_gren","soldier","soldier"],
 	["soldier","e_gren","soldier","e_sniper","soldier","soldier","e_mg"],
-	["soldier","e_gren","e_sniper","e_mg","soldier","soldier","e_gren","soldier"],
-	["e_mg","e_gren","e_sniper","soldier","soldier","e_gren","e_mg","soldier","e_sniper","soldier"],
+	["soldier","e_gren","e_sniper","e_mg","soldier","e_heavy","e_gren","soldier"],
+	["e_mg","e_gren","e_sniper","e_heavy","soldier","e_gren","e_mg","soldier","e_sniper","e_heavy"],
 ]
 
 const CP_DEFS := [Vector2(0.0,-6.0), Vector2(-9.0,4.0), Vector2(9.0,1.0)]
@@ -98,7 +99,10 @@ var hq_hp_max: int     = 100
 # ── Economy tuning ──
 const INCOME_BASE   := 8.0   # supplies/s from HQ logistics
 const INCOME_PER_CP := 5.0   # extra supplies/s per capture point held
-const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20}
+const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20, "e_heavy": 35}
+# Heavy armour: rifles/MGs do this fraction of damage; grenades, snipers and mortar do full
+const HEAVY_ARMOR_MOD := 0.35
+const ARMOR_PIERCING := ["grenadier", "sniper", "e_gren", "e_sniper"]
 const FINAL_ASSAULT_DELAY := 20.0  # seconds after the last wave timer expires before stragglers rush the HQ
 var _final_assault: bool = false
 var _hq_dmg_accum: float = 0.0   # fractional HQ damage carried between frames
@@ -260,6 +264,7 @@ func _do_ready_async() -> void:
 	_init_capture_points()
 	await get_tree().process_frame
 	_setup_hud()
+	_build_incoming_markers()
 	_build_pause_menu()
 	_build_marquee()
 	_build_minimap()
@@ -279,8 +284,41 @@ func _do_ready_async() -> void:
 	_endless_mode = bool(_em_raw) if _em_raw != null else false
 	game_active = true
 	_set_status("DEFEND THE NEIGHBORHOOD  |  TAP TO SELECT AND COMMAND")
-	if not FileAccess.file_exists("user://tutorial_done"):
+	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
+		_start_autotest()
+	elif not FileAccess.file_exists("user://tutorial_done"):
 		_start_tutorial()
+
+## Dev-only self-playing run: a starter squad at the HQ, 4x speed, logs the outcome.
+var _autotest: bool = false
+
+func _start_autotest() -> void:
+	_autotest = true
+	# `-- --autotest --slow` runs at 1x so visuals can be inspected by eye
+	Engine.time_scale = 1.0 if "--slow" in OS.get_cmdline_user_args() else 4.0
+	var squad := ["militia", "militia", "mg_team"]
+	for i in squad.size():
+		var a := TAU * float(i) / float(squad.size())
+		spawn_unit(squad[i], "player", HQ_X - 3.0 + cos(a) * 2.0, HQ_Z - 3.0 + sin(a) * 2.0)
+	print("AUTOTEST: started with %d units" % squad.size())
+	supplies = 400
+	# Stand-in for a basic player: every 6s of game time, spend supplies on a balanced mix
+	var t := Timer.new(); t.wait_time = 6.0; t.autostart = true
+	t.timeout.connect(_autotest_deploy)
+	add_child(t)
+
+func _autotest_deploy() -> void:
+	if not game_active: return
+	var mix := ["militia", "militia", "mg_team", "grenadier", "sniper", "medic"]
+	var tries := 0
+	while tries < 6:
+		var k: String = mix[_rng.randi() % mix.size()]
+		var cost := int(UNIT_DEFS[k].cost)
+		if supplies < cost: break
+		supplies -= cost
+		var a := _rng.randf() * TAU
+		spawn_unit(k, "player", HQ_X - 3.0 + cos(a) * 2.5, HQ_Z - 3.0 + sin(a) * 2.5)
+		tries += 1
 
 # ── WORLD BUILDING ────────────────────────────────────────────
 
@@ -2049,7 +2087,8 @@ func _build_unit_mesh(u: Unit, kind: String, team: String) -> void:
 
 	# ── KayKit Mannequin_Medium body ─────────────────────────────
 	var body := _CHAR_MAN.instantiate() as Node3D
-	body.scale = Vector3(0.22, 0.22, 0.22)
+	var bs := 0.27 if kind == "e_heavy" else 0.22
+	body.scale = Vector3(bs, bs, bs)
 	body.name = "Body"
 	u.add_child(body)
 
@@ -2198,6 +2237,7 @@ func _unit_abbrev(kind: String) -> String:
 		"e_gren":    return "GREN"
 		"e_sniper":  return "SNP"
 		"e_mg":      return "MG"
+		"e_heavy":   return "HVY"
 	return kind.left(3).to_upper()
 
 # ── Mannequin dressing ────────────────────────────────────────────
@@ -2230,6 +2270,10 @@ func _dress_mannequin(body: Node3D, kind: String, is_player: bool) -> void:
 			uniform_col = Color(0.19, 0.27, 0.13) if is_player else Color(0.36, 0.32, 0.19)
 			pants_col   = Color(0.15, 0.21, 0.10) if is_player else Color(0.28, 0.24, 0.15)
 			helm_col    = Color(0.16, 0.22, 0.11) if is_player else Color(0.26, 0.22, 0.14)
+		"e_heavy":
+			uniform_col = Color(0.18, 0.18, 0.20)   # dark plate carrier
+			pants_col   = Color(0.14, 0.14, 0.15)
+			helm_col    = Color(0.10, 0.10, 0.11)
 		"mg_team", "e_mg":
 			uniform_col = Color(0.20, 0.28, 0.14) if is_player else Color(0.44, 0.38, 0.23)
 			pants_col   = Color(0.17, 0.23, 0.11) if is_player else Color(0.35, 0.30, 0.18)
@@ -2423,6 +2467,7 @@ func _update_wave(delta: float) -> void:
 		elif not _final_assault and wave_timer <= -FINAL_ASSAULT_DELAY:
 			# Stragglers dug into bunkers would otherwise stall the last wave forever
 			_final_assault = true
+			if _autotest: print("AUTOTEST: final assault, %d enemies left" % enemies_left.size())
 			_set_status("FINAL ASSAULT — REMAINING ENEMIES ARE RUSHING THE HQ!", STATUS_CRITICAL)
 			Sounds.play("wave_alarm", 0.0)
 
@@ -2446,10 +2491,91 @@ func _gen_endless_wave(w: int) -> Array:
 	var count    := 5 + overflow * 2
 	var elite    := minf(0.80, 0.30 + overflow * 0.07)
 	var kinds    := ["e_mg", "e_gren", "e_sniper"]
+	if overflow >= 1: kinds.append("e_heavy")
 	var result: Array = []
 	for _i in count:
 		result.append(kinds[_rng.randi() % kinds.size()] if _rng.randf() < elite else "soldier")
 	return result
+
+## How many spawn edges wave number `wn` (1-based) attacks from.
+func _edge_count_for(wn: int) -> int:
+	return mini(1 + (wn - 1) / 2, 4)
+
+## Representative on-board point for each spawn edge (matches _wave_spawn_pos).
+func _edge_marker_pos(edge: int) -> Vector3:
+	match edge:
+		0: return Vector3(-HQ_X, 0.0, -HQ_Z)
+		1: return Vector3(0.0, 0.0, -HALF + 2.0)
+		2: return Vector3(-HALF + 2.0, 0.0, 0.0)
+		_: return Vector3(HALF - 2.0, 0.0, 0.0)
+
+const INCOMING_WARN_SECS := 15.0   # show spawn-edge markers this long before a wave
+var _incoming_markers: Array[Node3D] = []
+var _markers_shown: bool = false
+
+func _build_incoming_markers() -> void:
+	for edge in 4:
+		var root := Node3D.new()
+		root.position = _edge_marker_pos(edge)
+		root.visible = false
+		# Downward-pointing red arrow hovering over the spawn edge (a Label3D here never
+		# rendered under the fog overlay; a mesh with the same material path as the ring does)
+		var arrow_m := PrismMesh.new()
+		arrow_m.size = Vector3(3.0, 3.0, 0.35)
+		# Billboarding discards node rotation/negative scale, so bake the flip into the mesh
+		var flipped := ArrayMesh.new()
+		var arrs := arrow_m.get_mesh_arrays()
+		var verts: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
+		for vi in verts.size():
+			verts[vi].y = -verts[vi].y
+		arrs[Mesh.ARRAY_VERTEX] = verts
+		flipped.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrs)
+		var arrow_mat := StandardMaterial3D.new()
+		arrow_mat.albedo_color = Color(1.0, 0.22, 0.15, 0.95)
+		arrow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		arrow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		arrow_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED   # full billboard: no foreshortening from the top-down camera
+		arrow_mat.disable_fog = true
+		arrow_mat.no_depth_test = true
+		arrow_mat.render_priority = 127
+		arrow_mat.cull_mode = BaseMaterial3D.CULL_DISABLED   # flipped vertices reverse the winding
+		var arrow := MeshInstance3D.new(); arrow.mesh = flipped
+		arrow.set_surface_override_material(0, arrow_mat)
+		arrow.position = Vector3(0.0, 3.2, 0.0)
+		arrow.name = "Arrow"
+		root.add_child(arrow)
+		var ring_m := TorusMesh.new()
+		ring_m.inner_radius = 2.2; ring_m.outer_radius = 2.6; ring_m.ring_segments = 32
+		var ring_mat := StandardMaterial3D.new()
+		ring_mat.albedo_color = Color(1.0, 0.22, 0.15, 0.7)
+		ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		ring_mat.disable_fog = true
+		ring_mat.no_depth_test = true
+		ring_mat.render_priority = 127
+		var ring := MeshInstance3D.new(); ring.mesh = ring_m
+		ring.set_surface_override_material(0, ring_mat)
+		ring.position.y = 0.6   # just above the fog-of-war plane (y=0.5)
+		root.add_child(ring)
+		add_child(root)
+		_incoming_markers.append(root)
+
+func _update_incoming_markers() -> void:
+	if _incoming_markers.is_empty(): return
+	var more := _endless_mode or wave_num < _effective_wave_count()
+	var show := game_active and more and wave_timer <= INCOMING_WARN_SECS
+	var next_edges := _edge_count_for(wave_num + 1)
+	if _autotest and show != _markers_shown:
+		print("AUTOTEST: incoming markers %s (next wave %d, %d edge(s))" % ["ON" if show else "OFF", wave_num + 1, next_edges])
+	_markers_shown = show
+	var pulse := 0.75 + 0.25 * sin(Time.get_ticks_msec() * 0.008)
+	for edge in _incoming_markers.size():
+		var m := _incoming_markers[edge]
+		m.visible = show and edge < next_edges
+		if m.visible:
+			var arrow := m.get_node("Arrow") as MeshInstance3D
+			arrow.position.y = 3.2 + 0.5 * sin(Time.get_ticks_msec() * 0.006)
+			arrow.scale = Vector3.ONE * pulse
 
 func _launch_wave() -> void:
 	var w := wave_num  # capture before increment for generation + scaling
@@ -2472,8 +2598,9 @@ func _launch_wave() -> void:
 	Sounds.play("wave_alarm", 0.0)
 	_set_status("ENEMY ADVANCE — WAVE %d INCOMING!" % wave_num, STATUS_CRITICAL)
 	_flash_wave_banner(wave_num)
+	if _autotest: print("AUTOTEST: wave %d launched (%d units, kinds=%s)" % [wave_num, base_kinds.size(), str(base_kinds)])
 	# Later waves attack from more edges: wave 1-2 = 1, 3-4 = 2, 5+ = 4
-	var edge_count: int = mini(1 + (wave_num - 1) / 2, 4)
+	var edge_count: int = _edge_count_for(wave_num)
 	# Endless: +10% HP per overflow wave beyond the 5 base waves
 	var endless_scale := 1.0
 	if _endless_mode and w >= WAVE_DEFS.size():
@@ -2621,6 +2748,7 @@ func _death_effect(unit: Unit) -> void:
 		if not alive:
 			_set_status("NO DEFENDERS LEFT — DEPLOY REINFORCEMENTS!", STATUS_CRITICAL)
 
+const AUTO_COVER_RADIUS := 8   # tiles. Do not shrink: autotest A/B showed radius 2 loses 3/3 (no cover), 8 wins 3/3
 const MAX_BODIES := 40   # oldest bodies are removed beyond this so long/endless runs don't pile up nodes
 var _bodies: Array[Node3D] = []
 
@@ -2707,7 +2835,8 @@ func _tick_player(u: Unit, delta: float) -> void:
 		if u.cover_seek_timer <= 0.0:
 			u.cover_seek_timer = 4.0 + _rng.randf() * 3.0
 			if not _unit_in_cover(u):
-				var cp := _find_player_cover_pos(u)
+				# Idle units walk to nearby building cover; this is what keeps them alive
+				var cp := _find_player_cover_pos(u, AUTO_COVER_RADIUS)
 				if cp != Vector3.ZERO:
 					_move_with_path(u, cp)
 	# Idle intelligence: facing, spacing, role-specific repositioning
@@ -2997,11 +3126,11 @@ func _unit_in_cover(u: Unit) -> bool:
 				if tmap[nr][nc] == TILE_BUILDING: return true
 	return false
 
-func _find_player_cover_pos(u: Unit) -> Vector3:
+func _find_player_cover_pos(u: Unit, max_radius: int = 8) -> Vector3:
 	# Spiral outward to find the nearest passable tile adjacent to a building
 	var sr: int = int((u.global_position.z + HALF) / TCELL)
 	var sc: int = int((u.global_position.x + HALF) / TCELL)
-	for radius in range(1, 9):
+	for radius in range(1, max_radius + 1):
 		for ddr: int in range(-radius, radius + 1):
 			for ddc: int in range(-radius, radius + 1):
 				if absi(ddr) != radius and absi(ddc) != radius: continue
@@ -3232,6 +3361,8 @@ func _fire(shooter: Unit, target: Unit) -> void:
 		dmg = int(float(dmg) * mod)
 	elif target.in_cover:
 		dmg = int(float(dmg) * 0.70)
+	if target.kind == "e_heavy" and not (shooter.kind in ARMOR_PIERCING):
+		dmg = maxi(1, int(float(dmg) * HEAVY_ARMOR_MOD))
 	# Veteran accuracy bonus: +5% dmg per kill tier (max 3 tiers)
 	if shooter.vet_kills >= 5:
 		dmg = int(float(dmg) * (1.0 + 0.05 * minf(float(shooter.vet_kills) / 5.0, 3.0)))
@@ -3551,7 +3682,7 @@ func _init_fog() -> void:
 	_fog_tex = ImageTexture.create_from_image(_fog_img)
 	var mat := ShaderMaterial.new()
 	mat.shader = _SHADER_FOG
-	mat.render_priority = 127
+	mat.render_priority = 120   # under the wave-warning markers (127), over everything else
 	mat.set_shader_parameter("fog_texture", _fog_tex)
 	_fog_mesh.set_surface_override_material(0, mat)
 	add_child(_fog_mesh)
@@ -3787,6 +3918,9 @@ func _input(event: InputEvent) -> void:
 				spawn_unit("soldier", "enemy", HQ_X - 1.0, HQ_Z - 1.0)
 				_set_status("DEBUG: ENEMY SPAWNED AT HQ")
 				return
+			if not game_paused and game_active and not _tut_active and _handle_hotkey(e):
+				get_viewport().set_input_as_handled()   # keep Space etc. from also pressing a focused button
+				return
 			if not game_paused and game_active and e.keycode == KEY_F:
 				if not sel_units.is_empty():
 					cur_mode = "attack_move"
@@ -3993,6 +4127,61 @@ func _unit_at(world_pos: Vector3) -> Unit:
 		var d := wp2.distance_to(Vector2(unit.global_position.x, unit.global_position.z))
 		if d < best_d: best_d = d; best = unit
 	return best
+
+# ── Keyboard hotkeys (desktop) ────────────────────────────────────
+# Z X C V B deploy · 1-9 recall group · Ctrl+1-9 assign group
+# Space ability · H hold · R retreat · M mortar  (F attack-move, Esc pause elsewhere)
+const DEPLOY_KEYS := {KEY_Z: "militia", KEY_X: "grenadier", KEY_C: "sniper", KEY_V: "mg_team", KEY_B: "medic"}
+var _ctrl_groups: Dictionary = {}   # int -> Array of Unit
+
+func _handle_hotkey(e: InputEventKey) -> bool:
+	if DEPLOY_KEYS.has(e.keycode):
+		_start_deploy(str(DEPLOY_KEYS[e.keycode]))
+		return true
+	if e.keycode >= KEY_1 and e.keycode <= KEY_9:
+		var g: int = e.keycode - KEY_0
+		if e.ctrl_pressed:
+			_assign_group(g)
+		else:
+			_recall_group(g)
+		return true
+	match e.keycode:
+		KEY_SPACE: _use_ability(); return true
+		KEY_H:     _cmd_hold(); return true
+		KEY_R:     _cmd_retreat(); return true
+		KEY_M:     _cmd_mortar(); return true
+	return false
+
+func _assign_group(g: int) -> void:
+	var members: Array = []
+	for s in sel_units:
+		var su := s as Unit
+		if su != null and is_instance_valid(su) and su.hp > 0: members.append(su)
+	if members.is_empty():
+		_set_status("SELECT UNITS FIRST, THEN CTRL+%d TO MAKE A GROUP" % g); return
+	_ctrl_groups[g] = members
+	_set_status("GROUP %d SET — %d UNIT(S)  |  PRESS %d TO RECALL" % [g, members.size(), g])
+
+func _recall_group(g: int) -> void:
+	var alive: Array = []
+	for m in _ctrl_groups.get(g, []):
+		if is_instance_valid(m) and (m as Unit).hp > 0: alive.append(m)
+	_ctrl_groups[g] = alive
+	if alive.is_empty():
+		_set_status("GROUP %d IS EMPTY  |  CTRL+%d TO ASSIGN" % [g, g]); return
+	_deselect()
+	for m in alive:
+		var mu := m as Unit
+		mu.set_selected(true); sel_units.append(mu)
+	sel_unit = alive[0] as Unit
+	cur_mode = "none"
+	_update_unit_info()
+	var c := Vector3.ZERO
+	for m in alive: c += (m as Unit).global_position
+	c /= float(alive.size())
+	cam_target = Vector3(c.x, 0.0, c.z)
+	Sounds.play("click", -12.0)
+	_set_status("GROUP %d — %d UNIT(S)" % [g, alive.size()])
 
 func _select_unit(u: Unit) -> void:
 	for s in sel_units:
@@ -4266,6 +4455,11 @@ func _save_score(victory: bool) -> void:
 func _show_endgame(victory: bool) -> void:
 	if not game_active: return
 	game_active = false
+	if _autotest:
+		print("AUTOTEST: %s wave=%d kills=%d lost=%d hq=%d supplies=%d t=%.0fs" % [
+			"VICTORY" if victory else "DEFEAT", wave_num, kill_count, _units_lost, hq_hp, supplies,
+			Time.get_ticks_msec() / 1000.0])
+		get_tree().create_timer(1.0, true, false, true).timeout.connect(func()->void: get_tree().quit())
 	Engine.time_scale = 1.0   # always return to normal speed at end
 	_game_speed = 1.0
 	_refresh_speed_btn()
@@ -4654,10 +4848,16 @@ func _update_hud() -> void:
 	res_label.text = "SUPPLIES: %d  (+%d/s)" % [supplies, income_rate]
 	# Wave timer color coding
 	var t_left := maxi(0, int(wave_timer))
+	var foes := 0
+	for fu in units:
+		var fe := fu as Unit
+		if fe != null and fe.team == "enemy" and fe.hp > 0: foes += 1
+	var foe_txt := ("  |  HOSTILES %d" % foes) if foes > 0 else ""
 	if _endless_mode:
-		wave_label.text = "WAVE %d  |  %ds" % [wave_num, t_left]
+		wave_label.text = "WAVE %d  |  %ds%s" % [wave_num, t_left, foe_txt]
 	else:
-		wave_label.text = "WAVE %d/%d  |  %ds" % [wave_num, _effective_wave_count(), t_left]
+		wave_label.text = "WAVE %d/%d  |  %ds%s" % [wave_num, _effective_wave_count(), t_left, foe_txt]
+	_update_incoming_markers()
 	if not _endless_mode and wave_num >= _effective_wave_count():
 		wave_label.modulate = Color(1.0, 1.0, 1.0)
 	elif t_left < 8:

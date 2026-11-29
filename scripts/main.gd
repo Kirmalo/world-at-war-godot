@@ -36,6 +36,10 @@ var endless_mode:       bool = false
 
 func _ready() -> void:
 	_fade.color.a = 1.0   # start fully black — _do_transition fades in
+	# Dev: `godot --path . -- --autotest` skips the menus and runs a self-playing battle
+	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
+		show_generation()
+		return
 	show_globe()
 
 # ── NAVIGATION ───────────────────────────────────────────────────────────────

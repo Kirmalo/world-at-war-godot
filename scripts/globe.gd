@@ -148,10 +148,19 @@ func _load_sat_preview(lat: float, lon: float) -> void:
 func _check_osm(lat: float, lon: float) -> void:
 	_check_lat = lat
 	_check_lon = lon
-	generate_btn.disabled = true
+	http_check.cancel_request()
+	# Already generated here before: no need to ask Overpass again
+	if FileAccess.file_exists("user://map_cache/%.4f_%.4f.json" % [lat, lon]):
+		check_label.add_theme_color_override("font_color", Color(0.30, 1.00, 0.43))
+		check_label.text = "MAP DATA CACHED — READY"
+		generate_btn.disabled = false
+		return
+	# Keep the button usable while checking: generation has its own fallback,
+	# and a slow Overpass used to lock the screen for 10+ seconds.
+	generate_btn.disabled = false
 	check_label.add_theme_color_override("font_color", Color(0.65, 0.65, 0.35))
 	check_label.text = "CHECKING LOCATION DATA..."
-	http_check.cancel_request()
+	http_check.timeout = 8.0
 	var cos_lat := cos(deg_to_rad(lat))
 	var dlat    := 100.0 / 111000.0
 	var dlon    := 100.0 / (111000.0 * maxf(cos_lat, 0.0001))

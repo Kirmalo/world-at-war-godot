@@ -26,12 +26,26 @@ var _clon: float
 var _road_geoms: Array = []
 var _bld_geoms:  Array = []
 
+# Live feedback while Overpass is slow (first visit to a location can take a minute)
+const OSM_TIMEOUT := 45.0       # seconds; on timeout we fall back to a procedural map
+var _osm_wait: float = -1.0     # < 0 = not waiting
+
+func _process(delta: float) -> void:
+	if _osm_wait < 0.0: return
+	_osm_wait += delta
+	# Creep the bar from 30% toward 68% so it never looks frozen
+	progress_bar.value = 30.0 + 38.0 * (1.0 - exp(-_osm_wait / 20.0))
+	var hint := "  (FIRST VISIT CAN TAKE UP TO A MINUTE)" if _osm_wait > 6.0 else ""
+	_set_status("READING OPENSTREETMAP DATA... %ds%s" % [int(_osm_wait), hint])
+
 func _ready() -> void:
 	progress_bar.value = 0
 	var main := _main()
 	_clat = main.active_lat
 	_clon = main.active_lon
 	_ensure_cache_dir()
+	http_sat.timeout = 15.0
+	http_osm.timeout = OSM_TIMEOUT
 	http_sat.request_completed.connect(_on_sat_done)
 	http_osm.request_completed.connect(_on_osm_done)
 	var key := _get_mapbox_key()
@@ -103,9 +117,14 @@ func _fetch_osm() -> void:
 		+ "way[natural=wood](%s);" % bb
 		+ "way[leisure=park](%s);" % bb
 		+ ");out geom;")
+	_osm_wait = 0.0
 	http_osm.request("https://overpass-api.de/api/interpreter?data=" + q.uri_encode())
 
 func _on_osm_done(result: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
+	_osm_wait = -1.0
+	if result == HTTPRequest.RESULT_TIMEOUT:
+		_fallback("OPENSTREETMAP TIMED OUT — PROCEDURAL MAP")
+		return
 	if result != OK or code != 200:
 		_fallback("OSM UNAVAILABLE (CODE %d) — PROCEDURAL MAP" % code)
 		return
