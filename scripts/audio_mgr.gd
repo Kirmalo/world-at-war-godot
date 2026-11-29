@@ -15,7 +15,8 @@ func _ready() -> void:
 	# Pre-generate everything so first combat has no stutter
 	for s in ["shot_rifle","shot_mg","shot_sniper","explode","click","death","wave_alarm","victory","defeat","heal","capture","capture_lost","deploy","hq_alarm"]:
 		_cache[s] = _gen(s)
-	_start_ambient()
+	# Root is still adding its children while autoloads run _ready, so defer
+	_start_ambient.call_deferred()
 
 func _start_ambient() -> void:
 	var samples := _gen_ambient()
@@ -102,13 +103,13 @@ func _emit_3d(samples: PackedFloat32Array, at: Vector3, vol_db: float) -> void:
 	player.volume_db        = vol_db + master_volume_db
 	player.max_distance     = 40.0
 	player.attenuation_model = AudioStreamPlayer3D.ATTENUATION_INVERSE_DISTANCE
-	player.global_position  = at
 	# Parent to current scene so the active Camera3D acts as audio listener
 	var scene := get_tree().current_scene
 	if scene == null:
 		get_tree().root.add_child(player)
 	else:
 		scene.add_child(player)
+	player.global_position = at   # must be set after the player is inside the tree
 	player.play()
 	var pb := player.get_stream_playback() as AudioStreamGeneratorPlayback
 	if pb:
