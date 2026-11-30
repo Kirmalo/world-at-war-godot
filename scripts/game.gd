@@ -3,6 +3,7 @@ extends Node3D
 # Preload forces unit.gd to compile before this script parses its type annotations
 const Unit = preload("res://scripts/unit.gd")
 const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
+const CameraController = preload("res://scripts/game/camera_controller.gd")
 
 const _CHAR_MAN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Mannequin Character/characters/Mannequin_Medium.glb")
 const _CHAR_GEN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Animations/gltf/Rig_Medium/Rig_Medium_General.glb")
@@ -93,11 +94,7 @@ var _pause_overlay:  ColorRect   = null
 var _pause_panel:    Control     = null
 var _settings_panel: Control     = null
 
-# Camera
-# Open framed on the whole board, nudged toward the HQ (south-east) so the deploy zone is in view
-var cam_target: Vector3 = Vector3(3.0, 0.0, 5.0)
-var cam_zoom: float     = 40.0
-var cam_yaw: float      = 0.0
+# Camera input state (target/zoom/yaw and shake live in scripts/game/camera_controller.gd)
 var _drag_on: bool      = false
 var _drag_lx: float     = 0.0
 var _drag_ly: float     = 0.0
@@ -124,9 +121,6 @@ var _sel_box: Panel     = null
 var _rdrag_moved: bool  = false
 var _rdrag_sx: float    = 0.0
 var _rdrag_sy: float    = 0.0
-# Screen shake
-var _shake_intensity: float = 0.0
-var _shake_timer: float     = 0.0
 var _hq_alarm_timer: float  = 0.0
 var _unit_flanks:    Dictionary = {}  # enemy Unit -> persistent lateral angle (radians)
 var _unit_aps:       Dictionary = {}  # Unit -> AnimationPlayer
@@ -213,6 +207,7 @@ var _rng := RandomNumberGenerator.new()
 
 # Subsystems (scripts/game/*.gd) — children of this node, back-referencing it
 var _fog: FogMinimap = null
+var _cam: CameraController = null
 
 func _ready() -> void:
 	_rng.seed = hash(str(_main().active_lat) + str(_main().active_lon))
@@ -220,6 +215,10 @@ func _ready() -> void:
 	_fog.name = "FogMinimap"
 	_fog.setup(self)
 	add_child(_fog)
+	_cam = CameraController.new()
+	_cam.name = "CameraController"
+	_cam.setup(self)
+	add_child(_cam)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -260,8 +259,8 @@ func _do_ready_async() -> void:
 	_endless_mode = bool(_em_raw) if _em_raw != null else false
 	# Phones: the whole-board overview leaves units ~25 px wide; open on the HQ half
 	if _on_mobile:
-		cam_target = Vector3(8.0, 0.0, 8.0)
-		cam_zoom = 28.0
+		_cam.target = Vector3(8.0, 0.0, 8.0)
+		_cam.zoom = 28.0
 	game_active = true
 	_set_status("DEFEND THE NEIGHBORHOOD  |  TAP TO SELECT AND COMMAND")
 	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
@@ -2391,7 +2390,7 @@ func _attach_weapon(skeleton: Skeleton3D, kind: String) -> void:
 # ── GAME LOOP ──────────────────────────────────────────────────
 
 func _process(delta: float) -> void:
-	_update_camera(delta)
+	_cam.update(delta)
 	_fog.update_minimap()
 	# Grenade AoE cursor tracks mouse in grenade mode (hidden on touch devices)
 	if _grenade_cursor:
@@ -3431,11 +3430,7 @@ func _spawn_explosion(pos: Vector3) -> void:
 	# Screen shake scaled by distance to camera
 	var dist := camera_pivot.global_position.distance_to(pos)
 	if dist < 14.0:
-		_apply_shake(maxf(0.05, 0.45 * (1.0 - dist / 14.0)))
-
-func _apply_shake(intensity: float) -> void:
-	_shake_intensity = maxf(_shake_intensity, intensity)
-	_shake_timer = 0.35
+		_cam.apply_shake(maxf(0.05, 0.45 * (1.0 - dist / 14.0)))
 
 func _spawn_dmg_popup(pos: Vector3, dmg: int) -> void:
 	var lbl := Label3D.new()
@@ -3649,36 +3644,6 @@ func _spawn_muzzle(from: Vector3, to: Vector3) -> void:
 
 # ── CAMERA ────────────────────────────────────────────────────
 
-func _update_camera(delta: float) -> void:
-	# Q/E rotate camera yaw
-	if Input.is_key_pressed(KEY_Q): cam_yaw += delta * 1.6
-	if Input.is_key_pressed(KEY_E): cam_yaw -= delta * 1.6
-
-	# WASD / arrow key pan — corrected for camera yaw so W always moves "up screen"
-	var kb := Vector2.ZERO
-	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):    kb.y -= 1.0
-	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN):  kb.y += 1.0
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):  kb.x -= 1.0
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): kb.x += 1.0
-	if kb.length() > 0.0:
-		var spd: float = 18.0 * delta
-		var kbn := kb.normalized()
-		var cy := cos(cam_yaw); var sy := sin(cam_yaw)
-		cam_target.x = clampf(cam_target.x + (kbn.x * cy + kbn.y * sy) * spd, -HALF, HALF)
-		cam_target.z = clampf(cam_target.z + (-kbn.x * sy + kbn.y * cy) * spd, -HALF, HALF)
-	var cam_dest := Vector3(cam_target.x, 0.0, cam_target.z)
-	if _shake_timer > 0.0:
-		_shake_timer -= delta
-		var t := _shake_timer / 0.35
-		cam_dest += Vector3(_rng.randf_range(-1.0,1.0), 0.0, _rng.randf_range(-1.0,1.0)) * _shake_intensity * t
-	else:
-		_shake_intensity = 0.0
-	camera_pivot.position = camera_pivot.position.lerp(cam_dest, delta*5.0)
-	camera_pivot.rotation.y = cam_yaw
-	camera.position.y = lerpf(camera.position.y, cam_zoom,       delta*4.0)
-	camera.position.z = lerpf(camera.position.z, cam_zoom*0.78,  delta*4.0)
-	camera.look_at(camera_pivot.global_position, Vector3.UP)
-
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey:
 		var e := event as InputEventKey
@@ -3745,11 +3710,11 @@ func _input(event: InputEvent) -> void:
 				# against where the view really is; otherwise the pan overshoots.
 				var here := _ground_hit_raw(e.position)
 				if _pan_anchor != Vector3.INF and here != Vector3.INF:
-					var nx := clampf(cam_target.x + (_pan_anchor.x - here.x), -HALF, HALF)
-					var nz := clampf(cam_target.z + (_pan_anchor.z - here.z), -HALF, HALF)
-					camera_pivot.position.x += nx - cam_target.x
-					camera_pivot.position.z += nz - cam_target.z
-					cam_target.x = nx; cam_target.z = nz
+					var nx := clampf(_cam.target.x + (_pan_anchor.x - here.x), -HALF, HALF)
+					var nz := clampf(_cam.target.z + (_pan_anchor.z - here.z), -HALF, HALF)
+					camera_pivot.position.x += nx - _cam.target.x
+					camera_pivot.position.z += nz - _cam.target.z
+					_cam.target.x = nx; _cam.target.z = nz
 		else:
 			# Two fingers — pinch (zoom) + twist (rotate) + midpoint (pan)
 			var keys    := _touches.keys()
@@ -3765,7 +3730,7 @@ func _input(event: InputEvent) -> void:
 			var ang_prv  := atan2(b_prv.y - a_prv.y, b_prv.x - a_prv.x)
 			# Pinch → zoom (guard both distances to avoid near-zero division)
 			if dist_prv > 5.0 and dist_cur > 5.0:
-				cam_zoom = clampf(cam_zoom * (dist_prv / dist_cur), 10.0, 55.0)
+				_cam.zoom = clampf(_cam.zoom * (dist_prv / dist_cur), 10.0, 55.0)
 			# Twist → rotate, only after a deliberate twist (pinching used to spin the map)
 			var dang := ang_cur - ang_prv
 			while dang >  PI: dang -= TAU
@@ -3774,15 +3739,15 @@ func _input(event: InputEvent) -> void:
 				_twist_accum += dang
 				if absf(_twist_accum) > TWIST_DEADZONE: _twisting = true
 			else:
-				cam_yaw -= dang
+				_cam.yaw -= dang
 			# Midpoint drag → pan
 			var dm := mid_cur - mid_prv
-			var cy := cos(cam_yaw); var sy := sin(cam_yaw)
+			var cy := cos(_cam.yaw); var sy := sin(_cam.yaw)
 			var rx := dm.x * 0.045; var ry := dm.y * 0.045
-			cam_target.x -= rx * cy + ry * sy
-			cam_target.z -= -rx * sy + ry * cy
-			cam_target.x = clampf(cam_target.x, -HALF, HALF)
-			cam_target.z = clampf(cam_target.z, -HALF, HALF)
+			_cam.target.x -= rx * cy + ry * sy
+			_cam.target.z -= -rx * sy + ry * cy
+			_cam.target.x = clampf(_cam.target.x, -HALF, HALF)
+			_cam.target.z = clampf(_cam.target.z, -HALF, HALF)
 			_drag_moved = true
 	elif event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
 		# Android/iOS also emit a fake mouse event for every touch. The touch path above
@@ -3792,9 +3757,9 @@ func _input(event: InputEvent) -> void:
 	elif event is InputEventMouseButton:
 		var e := event as InputEventMouseButton
 		if e.button_index == MOUSE_BUTTON_WHEEL_UP:
-			cam_zoom = clampf(cam_zoom-2.5, 10.0, 55.0)
+			_cam.zoom = clampf(_cam.zoom-2.5, 10.0, 55.0)
 		elif e.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			cam_zoom = clampf(cam_zoom+2.5, 10.0, 55.0)
+			_cam.zoom = clampf(_cam.zoom+2.5, 10.0, 55.0)
 		elif e.button_index == MOUSE_BUTTON_LEFT:
 			if e.pressed:
 				_drag_sx=e.position.x; _drag_sy=e.position.y
@@ -3816,15 +3781,15 @@ func _input(event: InputEvent) -> void:
 	elif event is InputEventMouseMotion:
 		var e := event as InputEventMouseMotion
 		if _drag_on and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
-			var cy := cos(cam_yaw); var sy := sin(cam_yaw)
+			var cy := cos(_cam.yaw); var sy := sin(_cam.yaw)
 			var rx := e.relative.x * 0.06; var ry := e.relative.y * 0.06
-			cam_target.x -= rx * cy + ry * sy
-			cam_target.z -= -rx * sy + ry * cy
-			cam_target.x=clampf(cam_target.x,-HALF,HALF)
-			cam_target.z=clampf(cam_target.z,-HALF,HALF)
+			_cam.target.x -= rx * cy + ry * sy
+			_cam.target.z -= -rx * sy + ry * cy
+			_cam.target.x=clampf(_cam.target.x,-HALF,HALF)
+			_cam.target.z=clampf(_cam.target.z,-HALF,HALF)
 			if e.relative.length()>3.0: _rdrag_moved=true
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
-			cam_yaw -= e.relative.x * 0.008
+			_cam.yaw -= e.relative.x * 0.008
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 			if not _lmarquee:
 				if absf(e.position.x-_drag_sx)>8.0 or absf(e.position.y-_drag_sy)>8.0:
@@ -3992,7 +3957,7 @@ func _recall_group(g: int) -> void:
 	var c := Vector3.ZERO
 	for m in alive: c += (m as Unit).global_position
 	c /= float(alive.size())
-	cam_target = Vector3(c.x, 0.0, c.z)
+	_cam.target = Vector3(c.x, 0.0, c.z)
 	Sounds.play("click", -12.0)
 	_set_status("GROUP %d — %d UNIT(S)" % [g, alive.size()])
 
@@ -5184,7 +5149,7 @@ func _fire_mortar(pos: Vector3) -> void:
 	delay.tween_interval(0.85)
 	delay.tween_callback(func()->void:
 		_spawn_explosion(pos)
-		_apply_shake(0.35)
+		_cam.apply_shake(0.35)
 		var blast_dmg := 45 + randi() % 30
 		for ou in units:
 			var e := ou as Unit

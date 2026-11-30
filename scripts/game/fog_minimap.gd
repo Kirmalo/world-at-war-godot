@@ -127,8 +127,8 @@ func update_minimap() -> void:
 		var mp := _mm_w2s(unit.global_position)
 		dot.position = mp - dot.size * 0.5
 	if _mm_cam_rect:
-		var cam_target: Vector3 = game.cam_target
-		var cam_zoom: float = game.cam_zoom
+		var cam_target: Vector3 = game._cam.target
+		var cam_zoom: float = game._cam.zoom
 		var ctr   := _mm_w2s(Vector3(cam_target.x, 0.0, cam_target.z))
 		var ppw   := MM_SIZE / (HALF * 2.0)
 		var vw    := cam_zoom * ppw * 1.25
@@ -172,9 +172,9 @@ func _on_minimap_click(event: InputEvent) -> void:
 			_jump_camera_to(_mm_s2w(e.position))
 
 func _jump_camera_to(world: Vector3) -> void:
-	var t: Vector3 = game.cam_target
+	var t: Vector3 = game._cam.target
 	t.x = world.x; t.z = world.z
-	game.cam_target = t
+	game._cam.target = t
 
 func _mm_w2s(world: Vector3) -> Vector2:
 	return Vector2((world.x + HALF) / (HALF*2.0), (world.z + HALF) / (HALF*2.0)) * MM_SIZE
