@@ -132,10 +132,15 @@ ENEMY UNITS (Military, stronger stats):
 - **Ambient loop:** Procedurally generated background drone that loops seamlessly
 
 ### Map Generation (generation.gd)
-1. **Satellite fetch:** Mapbox Static API for preview (fallback: gray procedural)
-2. **OSM fetch:** Overpass API (hard-coded query in `generation.gd`; no Gemini call exists yet) for road/building geometries
+1. **Satellite fetch:** Mapbox Static API for preview and ground texture (15 s timeout; no key → no imagery, streets still load)
+2. **OSM data, first hit wins:**
+   - **Bundled:** `res://data/maps/{lat}_{lon}.json` for the preset cities (`campaign_data.gd` `LOCATIONS`). Built by `python tools/fetch_maps.py` (polite, one city at a time; slim tags, 5-decimal coords; `--force` refetches). Exported via `include_filter="data/maps/*.json"` in `export_presets.cfg`; keep that when adding presets.
+   - **User cache:** `user://map_cache/{lat}_{lon}.json`. Corrupt/empty files are deleted and treated as missing; files older than 30 days are refreshed but kept as a fallback.
+   - **Network:** Overpass, hard-coded query (no Gemini call exists yet), tried on `OSM_ENDPOINTS` in order (overpass-api.de 40 s, kumi.systems 25 s, private.coffee 25 s). The loading screen shows the elapsed seconds and the server being tried. Only good, non-empty responses are cached.
+   - **Stale cache**, if every server failed.
+   - **Procedural fallback** last: the loading screen says "USING A GENERATED CITY" for 2.5 s.
 3. **Tilemap creation:** Roads, buildings, trees, parks converted to tile grid
-4. **Caching:** Maps cached locally to avoid re-fetching on replay
+4. **Dev check:** `godot --headless --path . -s res://tools/gen_test.gd -- --lat=.. --lon=.. [--osm-offline] [--clear-cache]` runs generation alone and prints `GENTEST:`/`GENERATION:` lines. `--osm-offline` (debug builds, also works on the full game) points every server at an invalid host.
 
 ## Development Guidelines
 
@@ -328,7 +333,7 @@ For changes touching abuse protection, rate limits, background work, scheduled j
 - **Stutter prevention:** Sounds cached at startup, not generated during gameplay
 
 ### Abort/Retry Patterns
-- **Map Generation:** Fetch failure falls back to procedural generation (no user-visible error)
+- **Map Generation:** Bundled → cache → Overpass mirrors → stale cache → procedural fallback (shown on the loading screen)
 - **API Timeouts:** HTTPRequest retries via Godot's built-in timeout; generation proceeds offline
 - **Audio Failures:** Gracefully disabled if synthesis fails; game continues muted
 
