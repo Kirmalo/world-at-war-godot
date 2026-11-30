@@ -4,6 +4,7 @@ extends Node3D
 const Unit = preload("res://scripts/unit.gd")
 const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
 const CameraController = preload("res://scripts/game/camera_controller.gd")
+const WaveDirector = preload("res://scripts/game/wave_director.gd")
 
 const _CHAR_MAN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Mannequin Character/characters/Mannequin_Medium.glb")
 const _CHAR_GEN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Animations/gltf/Rig_Medium/Rig_Medium_General.glb")
@@ -68,7 +69,6 @@ var deploying_kind: String = ""
 var supplies: int      = 400
 var wave_num: int      = 0
 var wave_timer: float  = 50.0
-var _wave_cap: int     = 0    # 0 = full WAVE_DEFS; set from main.campaign_wave_cap
 var _endless_mode: bool = false  # set from main.endless_mode
 var game_active: bool  = false
 var kill_count: int    = 0
@@ -82,7 +82,6 @@ const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20, "
 # Heavy armour: rifles/MGs do this fraction of damage; grenades, snipers and mortar do full
 const HEAVY_ARMOR_MOD := 0.35
 const ARMOR_PIERCING := ["grenadier", "sniper", "e_gren", "e_sniper"]
-const FINAL_ASSAULT_DELAY := 20.0  # seconds after the last wave timer expires before stragglers rush the HQ
 var _final_assault: bool = false
 var _hq_dmg_accum: float = 0.0   # fractional HQ damage carried between frames
 const HQ_DPS_PER_ENEMY := 2.0     # HQ HP lost per second per enemy inside the HQ zone
@@ -155,7 +154,6 @@ var _squad_dest:  Dictionary = {}  # Unit -> Vector3 (individual formation slot 
 var _ability_btn: Button      = null
 var _barricades:  Array       = []  # Array of {node: MeshInstance3D, pos: Vector3}
 var _suppression_overlay: ColorRect = null
-var _wave_clear_notified: int = 0
 var _env_ref: Environment    = null
 var _on_mobile: bool         = false
 var _elapsed_sec: float      = 0.0
@@ -208,6 +206,7 @@ var _rng := RandomNumberGenerator.new()
 # Subsystems (scripts/game/*.gd) — children of this node, back-referencing it
 var _fog: FogMinimap = null
 var _cam: CameraController = null
+var _waves: WaveDirector = null
 
 func _ready() -> void:
 	_rng.seed = hash(str(_main().active_lat) + str(_main().active_lon))
@@ -219,6 +218,10 @@ func _ready() -> void:
 	_cam.name = "CameraController"
 	_cam.setup(self)
 	add_child(_cam)
+	_waves = WaveDirector.new()
+	_waves.name = "WaveDirector"
+	_waves.setup(self)
+	add_child(_waves)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -239,7 +242,7 @@ func _do_ready_async() -> void:
 	_init_capture_points()
 	await get_tree().process_frame
 	_setup_hud()
-	_build_incoming_markers()
+	_waves.build_incoming_markers()
 	_build_pause_menu()
 	_build_marquee()
 	_fog.build_minimap()
@@ -253,7 +256,7 @@ func _do_ready_async() -> void:
 		"hard": supplies = 225; wave_timer = 40.0
 	# Apply campaign wave cap (0 = no cap / use full WAVE_DEFS)
 	var _cap_raw = _main().get("campaign_wave_cap")
-	_wave_cap = int(_cap_raw) if _cap_raw != null else 0
+	_waves.wave_cap = int(_cap_raw) if _cap_raw != null else 0
 	# Endless mode: escalating waves, no victory condition
 	var _em_raw = _main().get("endless_mode")
 	_endless_mode = bool(_em_raw) if _em_raw != null else false
@@ -2404,208 +2407,11 @@ func _process(delta: float) -> void:
 	if not game_active or game_paused: return
 	_elapsed_sec += delta
 	_tick_status(delta)
-	_update_wave(delta)
+	_waves.update_wave(delta)
 	_update_units(delta)
 	_fog.update_fog()
 	_update_capture_points(delta)
 	_update_hud()
-
-func _effective_wave_count() -> int:
-	if _wave_cap > 0:
-		return mini(_wave_cap, WAVE_DEFS.size())
-	return WAVE_DEFS.size()
-
-func _update_wave(delta: float) -> void:
-	wave_timer -= delta
-	var eff_waves := _effective_wave_count()
-	# Clear bonus: cap wait to 10s once the field is clear
-	# In endless mode this applies every wave; in normal mode only while waves remain.
-	var more_waves := _endless_mode or wave_num < eff_waves
-	if wave_num > 0 and more_waves and wave_timer > 10.0:
-		var has_enemies := false
-		for u in units:
-			var ue := u as Unit
-			if ue != null and ue.team == "enemy" and ue.hp > 0:
-				has_enemies = true; break
-		if not has_enemies:
-			wave_timer = 10.0
-			if _wave_clear_notified < wave_num:
-				_wave_clear_notified = wave_num
-				_flash_wave_clear(wave_num)
-	if wave_timer <= 0.0 and more_waves:
-		_launch_wave()
-		match (_main().get("difficulty") as String):
-			"easy": wave_timer = 60.0
-			"hard": wave_timer = 40.0
-			_:      wave_timer = 50.0
-	elif not _endless_mode and wave_num >= eff_waves:
-		# Normal/campaign: victory when last wave is cleared
-		var enemies_left := units.filter(func(u): return (u as Unit) != null and (u as Unit).team == "enemy" and (u as Unit).hp > 0)
-		if enemies_left.is_empty():
-			_show_endgame(true)
-		elif not _final_assault and wave_timer <= -FINAL_ASSAULT_DELAY:
-			# Stragglers dug into bunkers would otherwise stall the last wave forever
-			_final_assault = true
-			if _autotest: print("AUTOTEST: final assault, %d enemies left" % enemies_left.size())
-			_set_status("FINAL ASSAULT — REMAINING ENEMIES ARE RUSHING THE HQ!", STATUS_CRITICAL)
-			Sounds.play("wave_alarm", 0.0)
-
-func _find_road_near(wx: float, wz: float, max_r: int = 5) -> Vector3:
-	var col0 := clampi(int((wx + HALF) / TCELL), 0, TG - 1)
-	var row0 := clampi(int((wz + HALF) / TCELL), 0, TG - 1)
-	for radius in range(0, max_r + 1):
-		for dr in range(-radius, radius + 1):
-			for dc in range(-radius, radius + 1):
-				if radius > 0 and abs(dr) != radius and abs(dc) != radius: continue
-				var r := row0 + dr; var c := col0 + dc
-				if r < 0 or r >= TG or c < 0 or c >= TG: continue
-				if tmap[r][c] == TILE_ROAD:
-					return Vector3(_tx(c), 0.0, _tz(r))
-	return Vector3(wx, 0.0, wz)
-
-func _gen_endless_wave(w: int) -> Array:
-	# Generates an escalating wave for wave index w (0-based) beyond WAVE_DEFS.
-	# overflow=0 → 5 units / 30% elite; each overflow adds 2 units and +7% elites.
-	var overflow := w - WAVE_DEFS.size()
-	var count    := 5 + overflow * 2
-	var elite    := minf(0.80, 0.30 + overflow * 0.07)
-	var kinds    := ["e_mg", "e_gren", "e_sniper"]
-	if overflow >= 1: kinds.append("e_heavy")
-	var result: Array = []
-	for _i in count:
-		result.append(kinds[_rng.randi() % kinds.size()] if _rng.randf() < elite else "soldier")
-	return result
-
-## How many spawn edges wave number `wn` (1-based) attacks from.
-func _edge_count_for(wn: int) -> int:
-	return mini(1 + (wn - 1) / 2, 4)
-
-## Representative on-board point for each spawn edge (matches _wave_spawn_pos).
-func _edge_marker_pos(edge: int) -> Vector3:
-	match edge:
-		0: return Vector3(-HQ_X, 0.0, -HQ_Z)
-		1: return Vector3(0.0, 0.0, -HALF + 2.0)
-		2: return Vector3(-HALF + 2.0, 0.0, 0.0)
-		_: return Vector3(HALF - 2.0, 0.0, 0.0)
-
-const INCOMING_WARN_SECS := 15.0   # show spawn-edge markers this long before a wave
-var _incoming_markers: Array[Node3D] = []
-var _markers_shown: bool = false
-
-func _build_incoming_markers() -> void:
-	for edge in 4:
-		var root := Node3D.new()
-		root.position = _edge_marker_pos(edge)
-		root.visible = false
-		# Downward-pointing red arrow hovering over the spawn edge (a Label3D here never
-		# rendered under the fog overlay; a mesh with the same material path as the ring does)
-		var arrow_m := PrismMesh.new()
-		arrow_m.size = Vector3(3.0, 3.0, 0.35)
-		# Billboarding discards node rotation/negative scale, so bake the flip into the mesh
-		var flipped := ArrayMesh.new()
-		var arrs := arrow_m.get_mesh_arrays()
-		var verts: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
-		for vi in verts.size():
-			verts[vi].y = -verts[vi].y
-		arrs[Mesh.ARRAY_VERTEX] = verts
-		flipped.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrs)
-		var arrow_mat := StandardMaterial3D.new()
-		arrow_mat.albedo_color = Color(1.0, 0.22, 0.15, 0.95)
-		arrow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		arrow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		arrow_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED   # full billboard: no foreshortening from the top-down camera
-		arrow_mat.disable_fog = true
-		arrow_mat.no_depth_test = true
-		arrow_mat.render_priority = 127
-		arrow_mat.cull_mode = BaseMaterial3D.CULL_DISABLED   # flipped vertices reverse the winding
-		var arrow := MeshInstance3D.new(); arrow.mesh = flipped
-		arrow.set_surface_override_material(0, arrow_mat)
-		arrow.position = Vector3(0.0, 3.2, 0.0)
-		arrow.name = "Arrow"
-		root.add_child(arrow)
-		var ring_m := TorusMesh.new()
-		ring_m.inner_radius = 2.2; ring_m.outer_radius = 2.6; ring_m.ring_segments = 32
-		var ring_mat := StandardMaterial3D.new()
-		ring_mat.albedo_color = Color(1.0, 0.22, 0.15, 0.7)
-		ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		ring_mat.disable_fog = true
-		ring_mat.no_depth_test = true
-		ring_mat.render_priority = 127
-		var ring := MeshInstance3D.new(); ring.mesh = ring_m
-		ring.set_surface_override_material(0, ring_mat)
-		ring.position.y = 0.6   # just above the fog-of-war plane (y=0.5)
-		root.add_child(ring)
-		add_child(root)
-		_incoming_markers.append(root)
-
-func _update_incoming_markers() -> void:
-	if _incoming_markers.is_empty(): return
-	var more := _endless_mode or wave_num < _effective_wave_count()
-	var show := game_active and more and wave_timer <= INCOMING_WARN_SECS
-	var next_edges := _edge_count_for(wave_num + 1)
-	if _autotest and show != _markers_shown:
-		print("AUTOTEST: incoming markers %s (next wave %d, %d edge(s))" % ["ON" if show else "OFF", wave_num + 1, next_edges])
-	_markers_shown = show
-	var pulse := 0.75 + 0.25 * sin(Time.get_ticks_msec() * 0.008)
-	for edge in _incoming_markers.size():
-		var m := _incoming_markers[edge]
-		m.visible = show and edge < next_edges
-		if m.visible:
-			var arrow := m.get_node("Arrow") as MeshInstance3D
-			arrow.position.y = 3.2 + 0.5 * sin(Time.get_ticks_msec() * 0.006)
-			arrow.scale = Vector3.ONE * pulse
-
-func _launch_wave() -> void:
-	var w := wave_num  # capture before increment for generation + scaling
-	var base_kinds: Array
-	if _endless_mode and w >= WAVE_DEFS.size():
-		base_kinds = _gen_endless_wave(w)
-	else:
-		base_kinds = WAVE_DEFS[w].duplicate()
-	wave_num += 1
-	# Wave variance: randomly add or remove one soldier (skip for generated endless waves)
-	var diff := _main().get("difficulty") as String
-	if not (_endless_mode and w >= WAVE_DEFS.size()):
-		var variance: int = _rng.randi_range(-1, 1)
-		if diff == "easy":   variance -= 1
-		elif diff == "hard": variance += 1
-		if variance > 0:
-			base_kinds.append("soldier")
-		elif variance < 0 and base_kinds.size() > 2:
-			base_kinds.remove_at(_rng.randi() % base_kinds.size())
-	Sounds.play("wave_alarm", 0.0)
-	_set_status("ENEMY ADVANCE — WAVE %d INCOMING!" % wave_num, STATUS_CRITICAL)
-	_flash_wave_banner(wave_num)
-	if _autotest: print("AUTOTEST: wave %d launched (%d units, kinds=%s)" % [wave_num, base_kinds.size(), str(base_kinds)])
-	# Later waves attack from more edges: wave 1-2 = 1, 3-4 = 2, 5+ = 4
-	var edge_count: int = _edge_count_for(wave_num)
-	# Endless: +10% HP per overflow wave beyond the 5 base waves
-	var endless_scale := 1.0
-	if _endless_mode and w >= WAVE_DEFS.size():
-		endless_scale = 1.0 + float(w - WAVE_DEFS.size()) * 0.10
-	for i in base_kinds.size():
-		var edge_idx: int = i % edge_count
-		var sp := _wave_spawn_pos(edge_idx)
-		var u := spawn_unit(str(base_kinds[i]), "enemy", sp.x, sp.z)
-		if u != null:
-			u.spawn_edge = edge_idx
-			# Difficulty + endless HP scaling
-			var hp_scale := endless_scale
-			if diff == "easy":   hp_scale *= 0.75
-			elif diff == "hard": hp_scale *= 1.25
-			if hp_scale != 1.0:
-				u.hp = maxi(1, int(float(u.hp) * hp_scale))
-				u.hp_max = u.hp
-			_unit_flanks[u] = _rng.randf_range(-0.55, 0.55)
-
-func _wave_spawn_pos(edge: int) -> Vector3:
-	var j: float = (_rng.randf() - 0.5) * 14.0
-	match edge:
-		0: return _find_road_near(-HQ_X + (_rng.randf()-0.5)*8.0, -HQ_Z + (_rng.randf()-0.5)*8.0)  # NW corner
-		1: return _find_road_near(j, -HALF + 1.0 + _rng.randf()*3.0)                               # North edge
-		2: return _find_road_near(-HALF + 1.0 + _rng.randf()*3.0, j)                               # West edge
-		_: return _find_road_near(HALF  - 1.0 - _rng.randf()*3.0, j)                               # East edge
 
 func _retreat_pos(u: Unit) -> Vector3:
 	var jitter := Vector3(_rng.randf_range(-4.0, 4.0), 0.0, _rng.randf_range(-4.0, 4.0))
@@ -4305,14 +4111,14 @@ func _show_endgame(victory: bool) -> void:
 		title.text     = "NEIGHBORHOOD DEFENDED!"
 		title.modulate = Color(0.3, 1.0, 0.43)
 		sub.text       = ("Waves repelled: %d / %d\nEnemy KIA: %d   Defenders lost: %d\nCPs held: %d / %d   Supplies: %d   Time: %d:%02d"
-			% [_effective_wave_count(), _effective_wave_count(), kill_count, _units_lost,
+			% [_waves.effective_wave_count(), _waves.effective_wave_count(), kill_count, _units_lost,
 			   cp_held, capture_points.size(), supplies, elapsed_min, elapsed_s])
 	else:
 		title.text     = "THE NEIGHBORHOOD HAS FALLEN"
 		title.modulate = Color(1.0, 0.3, 0.2)
 		var reason: String = "HQ destroyed." if hq_hp <= 0 else "Last defender fell."
 		sub.text       = ("%s\nWave %d / %d reached   Enemy KIA: %d   Defenders lost: %d\nCPs held: %d / %d   Supplies: %d   Time: %d:%02d"
-			% [reason, wave_num, _effective_wave_count(), kill_count, _units_lost,
+			% [reason, wave_num, _waves.effective_wave_count(), kill_count, _units_lost,
 			   cp_held, capture_points.size(), supplies, elapsed_min, elapsed_s])
 	var best_txt := "   NEW BEST!" if _last_score >= _best_score and _last_score > 0 else "   (BEST %d)" % _best_score
 	sub.text += "\nSCORE: %d%s" % [_last_score, best_txt]
@@ -4680,9 +4486,9 @@ func _update_hud() -> void:
 	if _endless_mode:
 		wave_label.text = "WAVE %d  |  %ds%s" % [wave_num, t_left, foe_txt]
 	else:
-		wave_label.text = "WAVE %d/%d  |  %ds%s" % [wave_num, _effective_wave_count(), t_left, foe_txt]
-	_update_incoming_markers()
-	if not _endless_mode and wave_num >= _effective_wave_count():
+		wave_label.text = "WAVE %d/%d  |  %ds%s" % [wave_num, _waves.effective_wave_count(), t_left, foe_txt]
+	_waves.update_incoming_markers()
+	if not _endless_mode and wave_num >= _waves.effective_wave_count():
 		wave_label.modulate = Color(1.0, 1.0, 1.0)
 	elif t_left < 8:
 		wave_label.modulate = Color(1.0, 0.28, 0.18)
