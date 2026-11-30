@@ -7,6 +7,13 @@ var game_scene            := preload("res://scenes/game.tscn")
 var campaign_brief_scene  := preload("res://scenes/campaign_brief.tscn")
 var campaign_world_scene  := preload("res://scenes/campaign_world.tscn")
 
+# Phones: the 1920x1080 layout scales down to ~3 mm buttons and ~1.5 mm text, so
+# 2D UI is enlarged (the 3D view is unaffected). Battle HUD gets the most; menus and
+# briefings are laid out for ~830-1080 px of height, so they get a milder boost.
+const MOBILE_UI_SCALE_GAME := 1.5
+const MOBILE_UI_SCALE_MENU := 1.2
+var _is_mobile: bool = false
+
 var _current: Node = null
 @onready var _fade: ColorRect = $FadeLayer/FadeRect
 
@@ -36,6 +43,7 @@ var endless_mode:       bool = false
 
 func _ready() -> void:
 	_fade.color.a = 1.0   # start fully black — _do_transition fades in
+	_is_mobile = OS.has_feature("mobile") or OS.get_name() in ["Android", "iOS"]
 	# Dev: `godot --path . -- --autotest` skips the menus and runs a self-playing battle
 	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
 		show_generation()
@@ -189,6 +197,9 @@ func _do_transition(node: Node) -> void:
 	_fade.visible = false
 
 func _switch_to(node: Node) -> void:
+	if _is_mobile:
+		var in_game := node.scene_file_path == game_scene.resource_path
+		get_window().content_scale_factor = MOBILE_UI_SCALE_GAME if in_game else MOBILE_UI_SCALE_MENU
 	if _current:
 		_current.queue_free()
 	_current = node

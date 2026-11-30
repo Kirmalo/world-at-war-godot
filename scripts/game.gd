@@ -128,6 +128,11 @@ var _drag_sy: float     = 0.0
 var _drag_moved: bool   = false
 var _touches:      Dictionary = {}   # finger index -> current Vector2
 var _touches_prev: Dictionary = {}   # finger index -> previous Vector2
+const TAP_SLOP_PX := 28.0             # finger travel (viewport px) before a touch becomes a pan
+const TWIST_DEADZONE := 0.30          # radians of two-finger twist before rotation kicks in
+var _pan_anchor: Vector3 = Vector3.INF   # ground point grabbed by the panning finger
+var _twist_accum: float = 0.0
+var _twisting: bool = false
 
 # Multi-select
 var sel_units: Array = []
@@ -282,6 +287,10 @@ func _do_ready_async() -> void:
 	# Endless mode: escalating waves, no victory condition
 	var _em_raw = _main().get("endless_mode")
 	_endless_mode = bool(_em_raw) if _em_raw != null else false
+	# Phones: the whole-board overview leaves units ~25 px wide; open on the HQ half
+	if _on_mobile:
+		cam_target = Vector3(8.0, 0.0, 8.0)
+		cam_zoom = 28.0
 	game_active = true
 	_set_status("DEFEND THE NEIGHBORHOOD  |  TAP TO SELECT AND COMMAND")
 	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
@@ -3927,6 +3936,10 @@ func _input(event: InputEvent) -> void:
 					_set_status("ATTACK-MOVE — CLICK DESTINATION, ENGAGE ON SIGHT")
 				return
 	if game_paused: return
+	# Desktop mirror case: emulate_touch_from_mouse sends a fake touch for every click;
+	# the mouse path handles the click, so drop the copy (see the mouse branch below).
+	if (event is InputEventScreenTouch or event is InputEventScreenDrag) and event.device == InputEvent.DEVICE_ID_EMULATION:
+		return
 	if event is InputEventScreenTouch:
 		_is_touch_device = true
 		var e := event as InputEventScreenTouch
@@ -3936,6 +3949,10 @@ func _input(event: InputEvent) -> void:
 			if _touches.size() == 1:
 				_drag_moved = false
 				_drag_sx = e.position.x; _drag_sy = e.position.y
+				_pan_anchor = _ground_hit_raw(e.position)
+			elif _touches.size() == 2:
+				_twist_accum = 0.0; _twisting = false
+				_drag_moved = true   # a second finger means this is a gesture, never a tap
 		else:
 			if _touches.size() == 1 and not _drag_moved:
 				_handle_tap(e.position)
@@ -3945,22 +3962,29 @@ func _input(event: InputEvent) -> void:
 			if _touches.size() == 1:
 				var remaining: Vector2 = _touches.values()[0]
 				_drag_sx = remaining.x; _drag_sy = remaining.y
+				_pan_anchor = _ground_hit_raw(remaining)
+				_drag_moved = true   # lifting one finger of a pinch must not fire a tap
 	elif event is InputEventScreenDrag:
 		var e := event as InputEventScreenDrag
 		_touches_prev[e.index] = _touches.get(e.index, e.position)
 		_touches[e.index]      = e.position
 		if _touches.size() < 2:
-			# Single finger — pan
-			var prev: Vector2 = _touches_prev.get(e.index, e.position)
-			var cy := cos(cam_yaw); var sy := sin(cam_yaw)
-			var rx := (e.position.x - prev.x) * 0.045
-			var ry := (e.position.y - prev.y) * 0.045
-			cam_target.x -= rx * cy + ry * sy
-			cam_target.z -= -rx * sy + ry * cy
-			cam_target.x = clampf(cam_target.x, -HALF, HALF)
-			cam_target.z = clampf(cam_target.z, -HALF, HALF)
-			if absf(e.position.x - _drag_sx) > 8.0 or absf(e.position.y - _drag_sy) > 8.0:
+			# Single finger — pan, but only once it is clearly a drag (finger jitter
+			# on a high-DPI screen used to turn taps into tiny pans and swallow them)
+			if not _drag_moved and Vector2(e.position.x - _drag_sx, e.position.y - _drag_sy).length() > TAP_SLOP_PX:
 				_drag_moved = true
+				_pan_anchor = _ground_hit_raw(e.position)
+			if _drag_moved:
+				# Keep the ground point under the finger: moves 1:1 at every zoom level.
+				# The camera is moved instantly (not eased) so the next event measures
+				# against where the view really is; otherwise the pan overshoots.
+				var here := _ground_hit_raw(e.position)
+				if _pan_anchor != Vector3.INF and here != Vector3.INF:
+					var nx := clampf(cam_target.x + (_pan_anchor.x - here.x), -HALF, HALF)
+					var nz := clampf(cam_target.z + (_pan_anchor.z - here.z), -HALF, HALF)
+					camera_pivot.position.x += nx - cam_target.x
+					camera_pivot.position.z += nz - cam_target.z
+					cam_target.x = nx; cam_target.z = nz
 		else:
 			# Two fingers — pinch (zoom) + twist (rotate) + midpoint (pan)
 			var keys    := _touches.keys()
@@ -3977,11 +4001,15 @@ func _input(event: InputEvent) -> void:
 			# Pinch → zoom (guard both distances to avoid near-zero division)
 			if dist_prv > 5.0 and dist_cur > 5.0:
 				cam_zoom = clampf(cam_zoom * (dist_prv / dist_cur), 10.0, 55.0)
-			# Twist → rotate
+			# Twist → rotate, only after a deliberate twist (pinching used to spin the map)
 			var dang := ang_cur - ang_prv
 			while dang >  PI: dang -= TAU
 			while dang < -PI: dang += TAU
-			cam_yaw -= dang
+			if not _twisting:
+				_twist_accum += dang
+				if absf(_twist_accum) > TWIST_DEADZONE: _twisting = true
+			else:
+				cam_yaw -= dang
 			# Midpoint drag → pan
 			var dm := mid_cur - mid_prv
 			var cy := cos(cam_yaw); var sy := sin(cam_yaw)
@@ -3991,6 +4019,11 @@ func _input(event: InputEvent) -> void:
 			cam_target.x = clampf(cam_target.x, -HALF, HALF)
 			cam_target.z = clampf(cam_target.z, -HALF, HALF)
 			_drag_moved = true
+	elif event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
+		# Android/iOS also emit a fake mouse event for every touch. The touch path above
+		# already handled it, so acting on this too fired every tap twice (select, then
+		# instantly deselect/move) and turned the end of a swipe into a stray tap.
+		return
 	elif event is InputEventMouseButton:
 		var e := event as InputEventMouseButton
 		if e.button_index == MOUSE_BUTTON_WHEEL_UP:
@@ -4061,7 +4094,7 @@ func _handle_tap(screen_pos: Vector2) -> void:
 			_set_status("MORTAR CANCELLED")
 		return
 
-	var tapped := _unit_at(wp)
+	var tapped := _unit_at_screen(screen_pos) if _is_touch_device else _unit_at(wp)
 
 	if not sel_units.is_empty():
 		# Explicit modes set by command buttons
@@ -4115,6 +4148,21 @@ func _handle_tap(screen_pos: Vector2) -> void:
 		_select_unit(tapped); return
 
 	_deselect()
+
+## Touch pick: nearest live unit within TOUCH_PICK_PX of the finger on screen,
+## so the target size stays finger-sized at every zoom level.
+const TOUCH_PICK_PX := 70.0
+func _unit_at_screen(screen_pos: Vector2) -> Unit:
+	var best: Unit = null
+	var best_d := TOUCH_PICK_PX
+	for u in units:
+		var unit := u as Unit
+		if unit == null or unit.hp <= 0 or not unit.visible: continue
+		var p3 := unit.global_position + Vector3(0.0, 0.4, 0.0)
+		if camera.is_position_behind(p3): continue
+		var d := camera.unproject_position(p3).distance_to(screen_pos)
+		if d < best_d: best_d = d; best = unit
+	return best
 
 func _unit_at(world_pos: Vector3) -> Unit:
 	if world_pos == Vector3.ZERO: return null
@@ -4326,7 +4374,7 @@ func _handle_right_click(screen_pos: Vector2) -> void:
 	if sel_units.is_empty(): return
 	var wp := _ground_hit(screen_pos)
 	if wp == Vector3.ZERO: return
-	var tapped := _unit_at(wp)
+	var tapped := _unit_at_screen(screen_pos) if _is_touch_device else _unit_at(wp)
 	if cur_mode == "grenade":
 		if sel_unit and sel_unit.hp > 0:
 			_fire_grenade(sel_unit, wp)
@@ -4415,6 +4463,13 @@ func _do_deploy(kind: String, px: float, pz: float) -> void:
 	_set_status("%s DEPLOYED  |  TAP TO PLACE ANOTHER  |  PRESS ✕ TO CANCEL" % def.name)
 
 # ── RAYCASTING ────────────────────────────────────────────────
+
+## Ground-plane hit with no board clamping (Vector3.INF if the ray misses).
+func _ground_hit_raw(screen_pos: Vector2) -> Vector3:
+	var from := camera.project_ray_origin(screen_pos)
+	var dir  := camera.project_ray_normal(screen_pos)
+	if dir.y > -0.0001: return Vector3.INF
+	return from + dir * (-from.y / dir.y)
 
 func _ground_hit(screen_pos: Vector2) -> Vector3:
 	var from := camera.project_ray_origin(screen_pos)
@@ -4599,6 +4654,16 @@ func _setup_hud() -> void:
 	spb.pressed.connect(func()->void: _toggle_speed())
 	$HUD/TopBar.add_child(spb)
 	_speed_btn = spb
+	# Let the four stat labels shrink (with "…") instead of pushing the buttons off
+	# the right edge on narrow/scaled phone screens
+	for lname in ["ResLabel", "WaveLabel", "KillsLabel", "HQLabel"]:
+		var tl := $HUD/TopBar.get_node_or_null(lname) as Label
+		if tl:
+			tl.clip_text = true
+			tl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	($HUD/TopBar as HBoxContainer).add_theme_constant_override("separation", 10)
+	mb.custom_minimum_size = Vector2(120, 48)
+	spb.custom_minimum_size = Vector2(64, 48)
 	var play_again_btn := $HUD/EndgamePanel/VBox/PlayAgainBtn as Button
 	if play_again_btn:
 		play_again_btn.pressed.connect(func()->void: Sounds.play("click"); _main().show_generation())
@@ -4649,12 +4714,18 @@ func _setup_hud() -> void:
 	_apply_safe_area()
 
 func _apply_safe_area() -> void:
+	# Safe area comes in physical screen pixels; the HUD lives in (scaled) viewport
+	# units, so convert before computing insets. Mixing the two pushed the deploy
+	# panel off-screen once the mobile UI scale was applied.
 	var safe := DisplayServer.get_display_safe_area()
 	var vp   := get_viewport().get_visible_rect().size
-	var top    := float(safe.position.y)
-	var bottom := vp.y - float(safe.position.y + safe.size.y)
-	var left   := float(safe.position.x)
-	var right  := vp.x - float(safe.position.x + safe.size.x)
+	var scr  := Vector2(DisplayServer.screen_get_size())
+	if scr.x < 1.0 or scr.y < 1.0: return
+	var k    := vp / scr
+	var top    := maxf(0.0, float(safe.position.y) * k.y)
+	var bottom := maxf(0.0, (scr.y - float(safe.position.y + safe.size.y)) * k.y)
+	var left   := maxf(0.0, float(safe.position.x) * k.x)
+	var right  := maxf(0.0, (scr.x - float(safe.position.x + safe.size.x)) * k.x)
 	if top < 1.0 and bottom < 1.0 and left < 1.0 and right < 1.0: return
 	# TopBar — push down by top inset
 	var tb := $HUD/TopBar as Control
