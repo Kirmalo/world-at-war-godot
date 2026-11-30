@@ -153,7 +153,12 @@ func _check_osm(lat: float, lon: float) -> void:
 	_check_lat = lat
 	_check_lon = lon
 	http_check.cancel_request()
-	# Already generated here before: no need to ask Overpass again
+	# Shipped with the game, or generated here before: no need to ask Overpass
+	if FileAccess.file_exists("res://data/maps/%.4f_%.4f.json" % [lat, lon]):
+		check_label.add_theme_color_override("font_color", Color(0.30, 1.00, 0.43))
+		check_label.text = "MAP DATA BUNDLED — READY"
+		generate_btn.disabled = false
+		return
 	if FileAccess.file_exists("user://map_cache/%.4f_%.4f.json" % [lat, lon]):
 		check_label.add_theme_color_override("font_color", Color(0.30, 1.00, 0.43))
 		check_label.text = "MAP DATA CACHED — READY"

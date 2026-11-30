@@ -27,16 +27,37 @@ var _road_geoms: Array = []
 var _bld_geoms:  Array = []
 
 # Live feedback while Overpass is slow (first visit to a location can take a minute)
-const OSM_TIMEOUT := 45.0       # seconds; on timeout we fall back to a procedural map
-var _osm_wait: float = -1.0     # < 0 = not waiting
+# Overpass servers, tried in order. Each gets its own timeout so one slow
+# server can't eat the whole wait; the main one gets a little longer.
+const OSM_ENDPOINTS := [
+	{"name": "overpass-api.de",       "url": "https://overpass-api.de/api/interpreter",          "timeout": 40.0},
+	{"name": "overpass.kumi.systems", "url": "https://overpass.kumi.systems/api/interpreter",    "timeout": 25.0},
+	{"name": "overpass.private.coffee", "url": "https://overpass.private.coffee/api/interpreter", "timeout": 25.0},
+]
+# Maps fetched once by tools/fetch_maps.py for the preset cities; shipped in the APK.
+const BUNDLED_DIR := "res://data/maps/"
+# A user cache older than this is refreshed from the network, but still used
+# if every server fails.
+const CACHE_MAX_AGE_S := 30 * 24 * 3600
+var _osm_wait: float = -1.0     # < 0 = not waiting; counts across all servers
+var _osm_query: String = ""
+var _mirror_idx: int = 0
+var _stale_elements: Array = []
 
 func _process(delta: float) -> void:
 	if _osm_wait < 0.0: return
 	_osm_wait += delta
 	# Creep the bar from 30% toward 68% so it never looks frozen
 	progress_bar.value = 30.0 + 38.0 * (1.0 - exp(-_osm_wait / 20.0))
-	var hint := "  (FIRST VISIT CAN TAKE UP TO A MINUTE)" if _osm_wait > 6.0 else ""
-	_set_status("READING OPENSTREETMAP DATA... %ds%s" % [int(_osm_wait), hint])
+	var server: String = OSM_ENDPOINTS[_mirror_idx].name if _mirror_idx < OSM_ENDPOINTS.size() else ""
+	var hint := "\n(FIRST VISIT CAN TAKE UP TO A MINUTE)" if _osm_wait > 6.0 else ""
+	_set_status("READING OPENSTREETMAP DATA... %ds\nSERVER %d/%d: %s%s"
+		% [int(_osm_wait), _mirror_idx + 1, OSM_ENDPOINTS.size(), server.to_upper(), hint])
+
+## Debug builds: `-- --osm-offline` points every server at an unreachable host,
+## to test the bundled / cached / fallback paths without touching the network.
+func _osm_offline() -> bool:
+	return OS.is_debug_build() and "--osm-offline" in OS.get_cmdline_user_args()
 
 func _ready() -> void:
 	progress_bar.value = 0
@@ -45,14 +66,12 @@ func _ready() -> void:
 	_clon = main.active_lon
 	_ensure_cache_dir()
 	http_sat.timeout = 15.0
-	http_osm.timeout = OSM_TIMEOUT
 	http_sat.request_completed.connect(_on_sat_done)
 	http_osm.request_completed.connect(_on_osm_done)
 	var key := _get_mapbox_key()
 	if key.is_empty():
-		_set_status("NO API KEY — PROCEDURAL MAP")
-		progress_bar.value = 100
-		_fallback("NO MAPBOX KEY — PROCEDURAL MAP")
+		# No satellite imagery, but the streets come from OSM, not Mapbox.
+		_load_osm()
 		return
 	_set_status("FETCHING SATELLITE PREVIEW...")
 	var url := ("https://api.mapbox.com/styles/v1/mapbox/satellite-v9/static/%.6f,%.6f,17,0/600x600?access_token=%s"
@@ -85,19 +104,52 @@ func _on_sat_done(result: int, code: int, _h: PackedStringArray, body: PackedByt
 			sat_preview.texture = ImageTexture.create_from_image(img)
 	progress_bar.value = 30
 
-	# Check OSM cache before hitting the network
+	_load_osm()
+
+# ── OSM sources: bundled → user cache → network (with mirrors) ────
+
+func _load_osm() -> void:
+	progress_bar.value = maxf(progress_bar.value, 30.0)
+	# 1. Shipped with the game (preset cities)
+	var bundled := _read_elements(BUNDLED_DIR + _cache_key() + ".json")
+	if not bundled.is_empty():
+		_set_status("LOADING BUNDLED MAP DATA...")
+		_process_osm(bundled, "BUNDLED")
+		return
+	# 2. User cache. A corrupt or empty file counts as missing and is removed.
 	var osm_path := _osm_cache_path()
 	if FileAccess.file_exists(osm_path):
-		_set_status("LOADING MAP DATA FROM CACHE...")
-		var f := FileAccess.open(osm_path, FileAccess.READ)
-		var cached := f.get_as_text()
-		f.close()
-		_process_osm(cached, true)
-	else:
-		_set_status("READING OPENSTREETMAP DATA...")
-		_fetch_osm()
+		var cached := _read_elements(osm_path)
+		if cached.is_empty():
+			DirAccess.remove_absolute(osm_path)
+		else:
+			var age := Time.get_unix_time_from_system() - FileAccess.get_modified_time(osm_path)
+			if age < CACHE_MAX_AGE_S:
+				_set_status("LOADING MAP DATA FROM CACHE...")
+				_process_osm(cached, "CACHED")
+				return
+			_stale_elements = cached   # refresh, but keep as a safety net
+	# 3. Network
+	_set_status("READING OPENSTREETMAP DATA...")
+	_fetch_osm()
 
-# ── OSM fetch ─────────────────────────────────────────────────────
+## Returns the "elements" array of a saved Overpass response, or [] if the
+## file is missing, unreadable, not JSON, or has no elements.
+func _read_elements(path: String) -> Array:
+	if not FileAccess.file_exists(path): return []
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null: return []
+	var text := f.get_as_text()
+	f.close()
+	return _parse_elements(text)
+
+func _parse_elements(text: String) -> Array:
+	var json := JSON.new()
+	if text.is_empty() or json.parse(text) != OK: return []
+	var data = json.get_data()
+	if typeof(data) != TYPE_DICTIONARY: return []
+	var els = data.get("elements", [])
+	return els if typeof(els) == TYPE_ARRAY else []
 
 func _fetch_osm() -> void:
 	var cos_lat := cos(deg_to_rad(_clat))
@@ -117,36 +169,71 @@ func _fetch_osm() -> void:
 		+ "way[natural=wood](%s);" % bb
 		+ "way[leisure=park](%s);" % bb
 		+ ");out geom;")
+	_osm_query = q
 	_osm_wait = 0.0
-	http_osm.request("https://overpass-api.de/api/interpreter?data=" + q.uri_encode())
+	_mirror_idx = 0
+	_try_mirror()
+
+func _try_mirror() -> void:
+	var ep: Dictionary = OSM_ENDPOINTS[_mirror_idx]
+	var base: String = "https://osm-offline.invalid/api/interpreter" if _osm_offline() else ep.url
+	http_osm.cancel_request()
+	http_osm.timeout = ep.timeout
+	# POST, as Overpass recommends: busy servers reject long GET queries with 502.
+	var err := http_osm.request(base, PackedStringArray([
+			"Content-Type: application/x-www-form-urlencoded",
+			"User-Agent: WorldAtWar/1.0 (Godot)"]),
+		HTTPClient.METHOD_POST, "data=" + _osm_query.uri_encode())
+	if err != OK:
+		_on_osm_done(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray())
 
 func _on_osm_done(result: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
-	_osm_wait = -1.0
+	var server: String = OSM_ENDPOINTS[_mirror_idx].name
+	var why := ""
+	var elements: Array = []
 	if result == HTTPRequest.RESULT_TIMEOUT:
-		_fallback("OPENSTREETMAP TIMED OUT — PROCEDURAL MAP")
+		why = "TIMED OUT"
+	elif result != OK or code != 200:
+		why = "UNAVAILABLE (RESULT %d, CODE %d)" % [result, code]
+	else:
+		var body_str := body.get_string_from_utf8()
+		elements = _parse_elements(body_str)
+		if elements.is_empty():
+			# Overpass reports load/timeout problems as a 200 with a "remark"
+			# and no elements; a truly empty spot has no remark.
+			if body_str.contains("\"remark\"") or not body_str.contains("\"elements\""):
+				why = "BAD RESPONSE"
+			else:
+				_osm_wait = -1.0
+				_fallback("NO OSM DATA FOR THIS LOCATION")
+				return
+	if why != "":
+		print("GENERATION: overpass %s %s" % [server, why])
+		_mirror_idx += 1
+		if _mirror_idx < OSM_ENDPOINTS.size():
+			_try_mirror.call_deferred()
+			return
+		_osm_wait = -1.0
+		if not _stale_elements.is_empty():
+			_process_osm(_stale_elements, "OFFLINE — OLDER CACHE")
+			return
+		_fallback("OPENSTREETMAP SERVERS UNREACHABLE")
 		return
-	if result != OK or code != 200:
-		_fallback("OSM UNAVAILABLE (CODE %d) — PROCEDURAL MAP" % code)
-		return
-	var body_str := body.get_string_from_utf8()
-	# Persist to cache for next visit
+	_osm_wait = -1.0
+	# Only a good, non-empty response is worth caching.
 	var f := FileAccess.open(_osm_cache_path(), FileAccess.WRITE)
 	if f:
-		f.store_string(body_str)
+		f.store_string(body.get_string_from_utf8())
 		f.close()
-	_process_osm(body_str, false)
+	_process_osm(elements, "" if _mirror_idx == 0 else "VIA " + server.to_upper())
 
 # ── OSM processing (shared between network and cache paths) ───────
 
-func _process_osm(body_str: String, from_cache: bool) -> void:
+## `source` is "" for a fresh download, else a tag like "BUNDLED" / "CACHED".
+func _process_osm(elements: Array, source: String) -> void:
 	progress_bar.value = 70
 	_set_status("PLACING BUILDINGS AND ROADS...")
-	var json := JSON.new()
-	if json.parse(body_str) != OK:
-		_fallback("OSM PARSE ERROR — PROCEDURAL MAP")
-		return
-	var data: Dictionary = json.get_data()
-	var elements: Array  = data.get("elements", [])
+	print("GENERATION: osm source=", source if source != "" else "NETWORK", " ways=", elements.size())
 	if elements.is_empty():
 		_fallback("NO OSM DATA FOR THIS LOCATION — PROCEDURAL MAP")
 		return
@@ -170,7 +257,7 @@ func _process_osm(body_str: String, from_cache: bool) -> void:
 	_main().using_ai_map  = true
 	_main().osm_roads     = _road_geoms
 	_main().osm_buildings = _bld_geoms
-	var src := " (CACHED)" if from_cache else ""
+	var src := " (%s)" % source if source != "" else ""
 	_set_status("MAPPED%s: %d BUILDINGS · %d ROAD TILES — FETCHING GROUND TEXTURE..." % [src, bld_n, road_n])
 	progress_bar.value = 85
 
@@ -182,7 +269,7 @@ func _process_osm(body_str: String, from_cache: bool) -> void:
 		_main().sat_image_data = sf.get_buffer(sf.get_length())
 		sf.close()
 		progress_bar.value = 100
-		_set_status("MAP READY — LAUNCHING" + (" (CACHED)" if from_cache else ""))
+		_set_status("MAP READY — LAUNCHING" + src)
 		_launch()
 	else:
 		_fetch_sat_ground()
@@ -310,6 +397,11 @@ func _mark(grid: Array, r: int, c: int, label: String, half_w: int) -> void:
 # ── Satellite ground texture ──────────────────────────────────────
 
 func _fetch_sat_ground() -> void:
+	if _get_mapbox_key().is_empty():
+		progress_bar.value = 100
+		_set_status("MAP READY — LAUNCHING (NO SATELLITE KEY)")
+		_launch()
+		return
 	var cos_lat := cos(deg_to_rad(_clat))
 	var dlat    := REAL_HALF / 111000.0
 	var dlon    := REAL_HALF / (111000.0 * maxf(cos_lat, 0.0001))
@@ -339,12 +431,15 @@ func _fetch_sat_ground() -> void:
 func _fallback(msg: String) -> void:
 	_main().ai_tile_grid = []
 	_main().using_ai_map = false
-	_set_status(msg)
+	# Never fall back silently: say plainly that this is not the real city,
+	# and hold the note long enough to read.
+	_set_status(msg + "\nREAL STREETS UNAVAILABLE — USING A GENERATED CITY")
+	print("GENERATION: fallback — ", msg)
 	progress_bar.value = 100
-	_launch()
+	_launch(2.5)
 
-func _launch() -> void:
-	await get_tree().create_timer(0.8).timeout
+func _launch(delay: float = 0.8) -> void:
+	await get_tree().create_timer(delay).timeout
 	_main().show_game()
 
 func _set_status(msg: String) -> void:
