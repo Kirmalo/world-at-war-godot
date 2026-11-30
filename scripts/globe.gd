@@ -60,6 +60,7 @@ func _ready() -> void:
 	_setup_endless_btn()
 	_setup_campaign_btn()
 	_setup_scores_btn()
+	_fit_short_screen()
 	# If we arrived here because main.gd wants a campaign city selection,
 	# update the UI to show a campaign-confirm button instead of Generate.
 	if has_meta("campaign_city_select") and bool(get_meta("campaign_city_select")):
@@ -314,6 +315,14 @@ func _on_generate() -> void:
 		_on_confirm_campaign_city()
 	else:
 		_main().show_generation()
+
+## Landscape phones with enlarged UI have ~900 px of height; the menu needs ~1050.
+## Shrink the two tall widgets and the spacing so GENERATE stays on screen.
+func _fit_short_screen() -> void:
+	if get_viewport_rect().size.y >= 1050.0: return
+	($VBox as VBoxContainer).add_theme_constant_override("separation", 6)
+	location_list.custom_minimum_size.y = 150
+	sat_preview.custom_minimum_size.y   = 70
 
 # ── HIGH SCORES ───────────────────────────────────────────────────────────────
 
