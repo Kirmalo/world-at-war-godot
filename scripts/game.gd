@@ -2,6 +2,7 @@ extends Node3D
 
 # Preload forces unit.gd to compile before this script parses its type annotations
 const Unit = preload("res://scripts/unit.gd")
+const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
 
 const _CHAR_MAN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Mannequin Character/characters/Mannequin_Medium.glb")
 const _CHAR_GEN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Animations/gltf/Rig_Medium/Rig_Medium_General.glb")
@@ -17,7 +18,6 @@ const _SHADER_WATER        := preload("res://shaders/water.gdshader")
 const _SHADER_TREE_CROWN   := preload("res://shaders/tree_crown.gdshader")
 const _SHADER_TREE_CONIFER := preload("res://shaders/tree_conifer.gdshader")
 const _SHADER_ZONE_PULSE   := preload("res://shaders/zone_pulse.gdshader")
-const _SHADER_FOG          := preload("res://shaders/fog.gdshader")
 
 # ── UNIT DEFINITIONS ──────────────────────────────────────────
 # Single source of truth lives in unit_defs.gd (class UnitDefs); edit stats there.
@@ -155,17 +155,11 @@ var _retreat_btn:     Button           = null
 var _vet_star_nodes:  Dictionary       = {}    # Unit -> Node3D star indicator
 var _grenade_cursor:  MeshInstance3D   = null  # AoE preview circle in grenade mode
 var _is_touch_device: bool             = false
-var _mm_cp_dots:      Array            = []    # ColorRect dots for CP ownership on minimap
 var _mg_deploy_timers: Dictionary      = {}    # Unit -> float (time until MG can fire after stopping)
 var _squad_speed: Dictionary = {}  # Unit -> float  (governed speed during group move)
 var _squad_dest:  Dictionary = {}  # Unit -> Vector3 (individual formation slot to reach on arrival)
 var _ability_btn: Button      = null
 var _barricades:  Array       = []  # Array of {node: MeshInstance3D, pos: Vector3}
-# Minimap
-var _mm_layer:    CanvasLayer = null
-var _mm_panel:    Control     = null
-var _mm_cam_rect: ColorRect   = null
-var _mm_dots:     Dictionary  = {}
 var _suppression_overlay: ColorRect = null
 var _wave_clear_notified: int = 0
 var _env_ref: Environment    = null
@@ -193,14 +187,6 @@ var _tut_active: bool        = false
 # Capture points
 var capture_points: Array = []
 
-# Fog of war
-const VISION_R      := 5   # default vision radius in tmap tiles
-const VISION_R_SNIP := 9   # sniper vision
-var fog:      Array          = []
-var _fog_mesh: MeshInstance3D = null
-var _fog_img:  Image          = null
-var _fog_tex:  ImageTexture   = null
-
 # Material cache
 var _mats: Dictionary = {}
 var _water_mat: ShaderMaterial = null
@@ -225,8 +211,15 @@ var _decal_tex:      ImageTexture            = null
 # RNG seeded per-map
 var _rng := RandomNumberGenerator.new()
 
+# Subsystems (scripts/game/*.gd) — children of this node, back-referencing it
+var _fog: FogMinimap = null
+
 func _ready() -> void:
 	_rng.seed = hash(str(_main().active_lat) + str(_main().active_lon))
+	_fog = FogMinimap.new()
+	_fog.name = "FogMinimap"
+	_fog.setup(self)
+	add_child(_fog)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -250,9 +243,9 @@ func _do_ready_async() -> void:
 	_build_incoming_markers()
 	_build_pause_menu()
 	_build_marquee()
-	_build_minimap()
+	_fog.build_minimap()
 	await get_tree().process_frame
-	_init_fog()
+	_fog.init_fog()
 	_init_effect_mats()
 	# Apply difficulty to starting conditions
 	var _diff := (_main().get("difficulty") as String) if _main().has_method("get") else "normal"
@@ -2065,7 +2058,7 @@ func spawn_unit(kind: String, team: String, px: float, pz: float) -> Unit:
 	var _cached_ap := _find_unit_ap(u)
 	if _cached_ap: _unit_aps[u] = _cached_ap
 	units.append(u)
-	_add_mm_dot(u)
+	_fog.add_mm_dot(u)
 	return u
 
 func _build_unit_mesh(u: Unit, kind: String, team: String) -> void:
@@ -2399,7 +2392,7 @@ func _attach_weapon(skeleton: Skeleton3D, kind: String) -> void:
 
 func _process(delta: float) -> void:
 	_update_camera(delta)
-	_update_minimap()
+	_fog.update_minimap()
 	# Grenade AoE cursor tracks mouse in grenade mode (hidden on touch devices)
 	if _grenade_cursor:
 		var in_grenade := cur_mode == "grenade" and game_active and not game_paused and not _is_touch_device
@@ -2414,7 +2407,7 @@ func _process(delta: float) -> void:
 	_tick_status(delta)
 	_update_wave(delta)
 	_update_units(delta)
-	_update_fog()
+	_fog.update_fog()
 	_update_capture_points(delta)
 	_update_hud()
 
@@ -2682,9 +2675,7 @@ func _update_units(delta: float) -> void:
 		if unit == sel_unit:
 			sel_unit = sel_units[0] as Unit if not sel_units.is_empty() else null
 			_update_unit_info()
-		if _mm_dots.has(unit):
-			var dot = _mm_dots[unit]; _mm_dots.erase(unit)
-			if is_instance_valid(dot): dot.queue_free()
+		_fog.remove_mm_dot(unit)
 		units.erase(unit)
 		_death_effect(unit)
 
@@ -3516,164 +3507,6 @@ func _issue_attack_move(wp: Vector3) -> void:
 	var lbl: String = UNIT_DEFS[(alive[0] as Unit).kind].name if count == 1 else "%d units" % count
 	_set_status("ATTACK-MOVING %s" % lbl)
 
-# ── MINIMAP ───────────────────────────────────────────────────
-
-const MM_SIZE   := 180.0
-const MM_MARGIN := 14.0
-
-func _build_minimap() -> void:
-	_mm_layer = CanvasLayer.new(); _mm_layer.layer = 8; add_child(_mm_layer)
-	_mm_panel = Control.new()
-	_mm_panel.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	_mm_panel.offset_left   = -(MM_SIZE + MM_MARGIN)
-	_mm_panel.offset_top    = -(MM_SIZE + MM_MARGIN)
-	_mm_panel.offset_right  = -MM_MARGIN
-	_mm_panel.offset_bottom = -MM_MARGIN
-	_mm_panel.mouse_filter  = Control.MOUSE_FILTER_STOP
-	_mm_panel.gui_input.connect(_on_minimap_click)
-	_mm_layer.add_child(_mm_panel)
-	# Dark border panel
-	var border := Panel.new()
-	border.set_anchors_preset(Control.PRESET_FULL_RECT)
-	border.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var ps := StyleBoxFlat.new()
-	ps.bg_color     = Color(0.04, 0.08, 0.04, 0.85)
-	ps.border_color = Color(0.22, 0.50, 0.22, 0.88)
-	ps.set_border_width_all(2); ps.set_corner_radius_all(3)
-	border.add_theme_stylebox_override("panel", ps)
-	_mm_panel.add_child(border)
-	# Terrain texture
-	var tr := TextureRect.new()
-	tr.texture = _build_minimap_texture()
-	tr.stretch_mode = TextureRect.STRETCH_SCALE
-	tr.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-	tr.set_anchors_preset(Control.PRESET_FULL_RECT)
-	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_mm_panel.add_child(tr)
-	# Camera viewport rect
-	_mm_cam_rect = ColorRect.new()
-	_mm_cam_rect.color = Color(1.0, 1.0, 1.0, 0.18)
-	_mm_cam_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_mm_panel.add_child(_mm_cam_rect)
-	# CP dots (dynamic — colored by owner, updated each frame)
-	_mm_cp_dots.clear()
-	for cp in capture_points:
-		var dot := ColorRect.new()
-		dot.size = Vector2(8.0, 8.0)
-		dot.color = Color(0.95, 0.85, 0.10)
-		dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		var mp := _mm_w2s(Vector3(float(cp.x), 0.0, float(cp.z)))
-		dot.position = mp - dot.size * 0.5
-		_mm_panel.add_child(dot)
-		_mm_cp_dots.append(dot)
-
-func _build_minimap_texture() -> ImageTexture:
-	var img := Image.create(TG, TG, false, Image.FORMAT_RGB8)
-	for r in TG:
-		for c in TG:
-			var col: Color
-			match tmap[r][c]:
-				TILE_ROAD:     col = Color(0.24, 0.24, 0.24)
-				TILE_BUILDING: col = Color(0.48, 0.44, 0.38)
-				TILE_TREE:     col = Color(0.10, 0.26, 0.07)
-				TILE_WATER:    col = Color(0.08, 0.20, 0.40)
-				TILE_PARK:     col = Color(0.14, 0.32, 0.10)
-				_:             col = Color(0.12, 0.16, 0.09)
-			img.set_pixel(c, r, col)
-	# Mark HQ zones
-	for dr in range(-1, 2):
-		for dc in range(-1, 2):
-			img.set_pixel(clampi(18+dc,0,TG-1), clampi(18+dr,0,TG-1), Color(0.28, 1.0, 0.43))
-			img.set_pixel(clampi(2+dc,0,TG-1),  clampi(2+dr,0,TG-1),  Color(1.0, 0.22, 0.15))
-	# Mark capture points
-	for cp_v in CP_DEFS:
-		var cc: int = clampi(int((float(cp_v.x) + HALF) / TCELL), 0, TG-1)
-		var cr: int = clampi(int((float(cp_v.y) + HALF) / TCELL), 0, TG-1)
-		img.set_pixel(cc, cr, Color(0.95, 0.85, 0.10))
-	return ImageTexture.create_from_image(img)
-
-func _update_minimap() -> void:
-	if _mm_panel == null: return
-	for u in _mm_dots:
-		var unit := u as Unit
-		var dot  := _mm_dots[u] as ColorRect
-		if unit == null or dot == null: continue
-		var mp := _mm_w2s(unit.global_position)
-		dot.position = mp - dot.size * 0.5
-	if _mm_cam_rect:
-		var ctr   := _mm_w2s(Vector3(cam_target.x, 0.0, cam_target.z))
-		var ppw   := MM_SIZE / (HALF * 2.0)
-		var vw    := cam_zoom * ppw * 1.25
-		var vh    := vw * 0.58
-		_mm_cam_rect.size     = Vector2(vw, vh)
-		_mm_cam_rect.position = ctr - _mm_cam_rect.size * 0.5
-	# Update CP dot colors to reflect current ownership
-	for i in _mm_cp_dots.size():
-		if i >= capture_points.size(): break
-		var dot := _mm_cp_dots[i] as ColorRect
-		if dot == null: continue
-		var cp_owner: String = str(capture_points[i].owner)
-		match cp_owner:
-			"player": dot.color = Color(0.28, 1.0, 0.43)
-			"enemy":  dot.color = Color(1.0, 0.22, 0.15)
-			_:        dot.color = Color(0.95, 0.85, 0.10)
-
-func _add_mm_dot(u: Unit) -> void:
-	if _mm_panel == null: return
-	var dot := ColorRect.new()
-	dot.size         = Vector2(5.0, 5.0)
-	dot.color        = Color(0.28, 1.0, 0.43, 0.95) if u.team == "player" else Color(1.0, 0.22, 0.15, 0.95)
-	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_mm_panel.add_child(dot)
-	_mm_dots[u] = dot
-
-func _on_minimap_click(event: InputEvent) -> void:
-	if event is InputEventMouseButton:
-		var e := event as InputEventMouseButton
-		if e.button_index == MOUSE_BUTTON_LEFT and e.pressed:
-			var world := _mm_s2w(e.position)
-			cam_target.x = world.x; cam_target.z = world.z
-	elif event is InputEventScreenTouch:
-		var e := event as InputEventScreenTouch
-		if e.pressed:
-			var world := _mm_s2w(e.position)
-			cam_target.x = world.x; cam_target.z = world.z
-
-func _mm_w2s(world: Vector3) -> Vector2:
-	return Vector2((world.x + HALF) / (HALF*2.0), (world.z + HALF) / (HALF*2.0)) * MM_SIZE
-
-func _mm_s2w(mm: Vector2) -> Vector3:
-	return Vector3(mm.x / MM_SIZE * HALF*2.0 - HALF, 0.0, mm.y / MM_SIZE * HALF*2.0 - HALF)
-
-func _init_fog() -> void:
-	fog = []
-	for _r in TG:
-		var row: Array = []; for _c in TG: row.append(0)
-		fog.append(row)
-	# Pre-reveal the player HQ area so they can see their start zone
-	var hq_col := clampi(int((HQ_X + HALF) / TCELL), 0, TG - 1)
-	var hq_row := clampi(int((HQ_Z + HALF) / TCELL), 0, TG - 1)
-	for dr in range(-4, 5):
-		for dc in range(-4, 5):
-			if dr*dr + dc*dc <= 20:
-				var r := hq_row + dr; var c := hq_col + dc
-				if r >= 0 and r < TG and c >= 0 and c < TG:
-					fog[r][c] = 1
-	# Build fog overlay mesh
-	var pm := PlaneMesh.new()
-	pm.size = Vector2(HALF * 2.0 + 2.0, HALF * 2.0 + 2.0)
-	_fog_mesh = MeshInstance3D.new()
-	_fog_mesh.mesh = pm
-	_fog_mesh.position = Vector3(0.0, 0.5, 0.0)
-	_fog_img = Image.create(TG, TG, false, Image.FORMAT_RGBA8)
-	_fog_tex = ImageTexture.create_from_image(_fog_img)
-	var mat := ShaderMaterial.new()
-	mat.shader = _SHADER_FOG
-	mat.render_priority = 120   # under the wave-warning markers (127), over everything else
-	mat.set_shader_parameter("fog_texture", _fog_tex)
-	_fog_mesh.set_surface_override_material(0, mat)
-	add_child(_fog_mesh)
-
 func _init_effect_mats() -> void:
 	# ── Muzzle flash — shared material + mesh, new MeshInstance per shot ─────
 	var mmat := StandardMaterial3D.new()
@@ -3775,52 +3608,6 @@ func _init_effect_mats() -> void:
 				var a := clampf(1.0 - clampf((r - (edge_r - 0.18)) / 0.18, 0.0, 1.0), 0.0, 0.78)
 				img.set_pixel(px, py, Color(0.05, 0.03, 0.01, a))
 	_decal_tex = ImageTexture.create_from_image(img)
-
-func _update_fog() -> void:
-	var changed := false
-	# Decay visible → seen
-	for r in TG:
-		for c in TG:
-			if fog[r][c] == 2:
-				fog[r][c] = 1
-				changed = true
-	# Reveal tiles in range of each living player unit
-	for u in units:
-		var unit := u as Unit
-		if unit == null or unit.hp <= 0 or unit.team != "player": continue
-		var vision: int = VISION_R_SNIP if unit.kind == "sniper" else VISION_R
-		var uc := clampi(int((unit.global_position.x + HALF) / TCELL), 0, TG - 1)
-		var ur := clampi(int((unit.global_position.z + HALF) / TCELL), 0, TG - 1)
-		for dr in range(-vision, vision + 1):
-			for dc in range(-vision, vision + 1):
-				if dr*dr + dc*dc > vision*vision: continue
-				var r := ur + dr; var c := uc + dc
-				if r >= 0 and r < TG and c >= 0 and c < TG:
-					if fog[r][c] != 2:
-						fog[r][c] = 2
-						changed = true
-	# Only upload to GPU when the fog state actually changed this frame
-	if not changed: return
-	for r in TG:
-		for c in TG:
-			var a: float
-			match fog[r][c]:
-				0: a = 0.93
-				1: a = 0.55
-				_: a = 0.0
-			_fog_img.set_pixel(c, r, Color(0.0, 0.01, 0.04, a))
-	_fog_tex.update(_fog_img)
-	# Show/hide enemy units and their minimap dots
-	for u in units:
-		var unit := u as Unit
-		if unit == null or unit.team != "enemy": continue
-		var ec := clampi(int((unit.global_position.x + HALF) / TCELL), 0, TG - 1)
-		var er := clampi(int((unit.global_position.z + HALF) / TCELL), 0, TG - 1)
-		var in_sight: bool = fog[er][ec] == 2
-		unit.visible = in_sight
-		if _mm_dots.has(unit):
-			var dot := _mm_dots[unit] as ColorRect
-			if dot: dot.visible = in_sight
 
 func _nearest_enemy(u: Unit, max_r: float) -> Unit:
 	var best: Unit = null
