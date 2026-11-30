@@ -15,6 +15,10 @@ const HQ_X  := 16.0
 const HQ_Z  := 16.0
 const TILE_ROAD := 1
 
+# Wave pacing: each enemy still alive when a wave launches pushes the NEXT wave back,
+# so a defence that is behind gets breathing room instead of waves stacking up
+const CARRYOVER_DELAY_PER_ENEMY := 3.0
+const CARRYOVER_DELAY_MAX := 24.0
 const FINAL_ASSAULT_DELAY := 20.0  # seconds after the last wave timer expires before stragglers rush the HQ
 const INCOMING_WARN_SECS := 15.0   # show spawn-edge markers this long before a wave
 
@@ -54,11 +58,16 @@ func update_wave(delta: float) -> void:
 				_wave_clear_notified = game.wave_num
 				game._flash_wave_clear(game.wave_num)
 	if game.wave_timer <= 0.0 and more_waves:
+		var leftover := 0
+		for u in units:
+			var ul := u as Unit
+			if ul != null and ul.team == "enemy" and ul.hp > 0: leftover += 1
 		_launch_wave()
 		match (game._main().get("difficulty") as String):
 			"easy": game.wave_timer = 60.0
 			"hard": game.wave_timer = 40.0
 			_:      game.wave_timer = 50.0
+		game.wave_timer += minf(CARRYOVER_DELAY_MAX, float(leftover) * CARRYOVER_DELAY_PER_ENEMY)
 	elif not game._endless_mode and game.wave_num >= eff_waves:
 		# Normal/campaign: victory when last wave is cleared
 		var enemies_left := units.filter(func(u): return (u as Unit) != null and (u as Unit).team == "enemy" and (u as Unit).hp > 0)

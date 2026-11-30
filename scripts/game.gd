@@ -79,6 +79,9 @@ var hq_hp_max: int     = 100
 # ── Economy tuning ──
 const INCOME_BASE   := 8.0   # supplies/s from HQ logistics
 const INCOME_PER_CP := 5.0   # extra supplies/s per capture point held
+# Catch-up income: extra supplies/s per enemy that outnumbers your living defenders (capped)
+const INCOME_CATCHUP_PER_ENEMY := 2.0
+const INCOME_CATCHUP_MAX := 16.0
 const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20, "e_heavy": 35}
 # Heavy armour: rifles/MGs do this fraction of damage; grenades, snipers and mortar do full
 const HEAVY_ARMOR_MOD := 0.35
@@ -86,6 +89,16 @@ const ARMOR_PIERCING := ["grenadier", "sniper", "e_gren", "e_sniper"]
 var _final_assault: bool = false
 var _hq_dmg_accum: float = 0.0   # fractional HQ damage carried between frames
 const HQ_DPS_PER_ENEMY := 2.0     # HQ HP lost per second per enemy inside the HQ zone
+const HQ_DPS_MAX := 6.0           # total drain cap, so a mass rush takes >15s and can be answered
+# Comeback: the HQ's own guns pick off enemies camping near it, firing faster when it has few
+# defenders, and fresh deployments take reduced damage briefly so reinforcements aren't spawn-killed
+const HQ_GUN_RANGE := 14.0
+const HQ_GUN_INTERVAL := 1.6      # seconds between shots with defenders nearby
+const HQ_GUN_INTERVAL_ALONE := 0.9
+const HQ_GUN_DMG := Vector2i(22, 36)
+const DEPLOY_SHIELD_TIME := 4.0
+var _hq_gun_timer: float = 0.0
+var _at_killers: Dictionary = {}   # autotest: player deaths by killer kind
 var game_paused: bool  = false
 
 # Pause menu refs (built in code)
@@ -292,6 +305,16 @@ func _start_autotest() -> void:
 
 func _autotest_deploy() -> void:
 	if not game_active: return
+	var n_p := 0; var n_e := 0; var n_cp := 0
+	for u in units:
+		var uu := u as Unit
+		if uu == null or uu.hp <= 0: continue
+		if uu.team == "player": n_p += 1
+		else: n_e += 1
+	for cp in capture_points:
+		if cp.owner == "player": n_cp += 1
+	print("AUTOTEST: tick wave=%d timer=%.0f sup=%d alive=%d enemies=%d cp=%d/%d hq=%d kills=%d lost=%d" % [
+		wave_num, wave_timer, supplies, n_p, n_e, n_cp, capture_points.size(), hq_hp, kill_count, _units_lost])
 	var mix := ["militia", "militia", "mg_team", "grenadier", "sniper", "medic"]
 	var tries := 0
 	while tries < 6:
@@ -1832,6 +1855,16 @@ func _build_cp_flag(px: float, pz: float) -> Node3D:
 	n.add_child(gcount)
 	add_child(n); return n
 
+# Comeback income: a defence that has fallen behind on numbers earns more, so it can rebuild
+func _catchup_income() -> float:
+	var n_p := 0; var n_e := 0
+	for u in units:
+		var uu := u as Unit
+		if uu == null or uu.hp <= 0: continue
+		if uu.team == "player": n_p += 1
+		else: n_e += 1
+	return minf(INCOME_CATCHUP_MAX, float(maxi(0, n_e - n_p)) * INCOME_CATCHUP_PER_ENEMY)
+
 func _update_capture_points(delta: float) -> void:
 	var bonus: float = 0.0
 	for cp in capture_points:
@@ -1866,7 +1899,7 @@ func _update_capture_points(delta: float) -> void:
 				var s := 0.35 + prog * 0.65
 				ring.scale = Vector3(s, s, s)
 				ring.visible = true
-	supply_accum += delta * (INCOME_BASE + bonus)
+	supply_accum += delta * (INCOME_BASE + bonus + _catchup_income())
 	if supply_accum >= 1.0:
 		supplies += int(supply_accum)
 		supply_accum = fmod(supply_accum, 1.0)
@@ -2062,6 +2095,7 @@ func spawn_unit(kind: String, team: String, px: float, pz: float) -> Unit:
 	if _cached_ap: _unit_aps[u] = _cached_ap
 	units.append(u)
 	_fog.add_mm_dot(u)
+	if team == "player": u.spawn_shield = DEPLOY_SHIELD_TIME
 	return u
 
 func _build_unit_mesh(u: Unit, kind: String, team: String) -> void:
@@ -2427,15 +2461,43 @@ func _retreat_pos(u: Unit) -> Vector3:
 		0.0,
 		clampf(base.z + jitter.z, -HALF + 1.0, HALF - 1.0))
 
+func _tick_hq_guns(delta: float, hq_pos: Vector3) -> void:
+	_hq_gun_timer -= delta
+	if _hq_gun_timer > 0.0: return
+	var best: Unit = null; var best_d := HQ_GUN_RANGE
+	var defenders := 0
+	for u in units:
+		var uu := u as Unit
+		if uu == null or uu.hp <= 0: continue
+		var d := uu.global_position.distance_to(hq_pos)
+		if uu.team == "player":
+			if d < 6.0: defenders += 1
+		elif d < best_d:
+			best_d = d; best = uu
+	if best == null:
+		_hq_gun_timer = 0.25; return
+	_hq_gun_timer = HQ_GUN_INTERVAL_ALONE if defenders < 2 else HQ_GUN_INTERVAL
+	var dmg := _rng.randi_range(HQ_GUN_DMG.x, HQ_GUN_DMG.y)
+	if best.kind == "e_heavy": dmg = maxi(1, int(float(dmg) * HEAVY_ARMOR_MOD))
+	elif best.garrisoned or best.in_cover: dmg = int(float(dmg) * 0.7)
+	best.take_damage(dmg)
+	_flash_hit(best)
+	_spawn_muzzle(hq_pos + Vector3(0.0, 1.6, 0.0), best.global_position)
+	Sounds.play_at("shot_mg", hq_pos, -4.0)
+	_spawn_dmg_popup(best.global_position + Vector3(0.0, 1.2, 0.0), dmg)
+
 func _update_units(delta: float) -> void:
 	var dead: Array = []
 	var hq_pos := Vector3(HQ_X, 0.0, HQ_Z)
 	_hq_alarm_timer = maxf(0.0, _hq_alarm_timer - delta)
+	_tick_hq_guns(delta, hq_pos)
+	var hq_drain_budget := HQ_DPS_MAX * delta
 	for u in units:
 		var unit := u as Unit
 		if unit == null: continue
 		if unit.hp <= 0:
 			dead.append(unit); continue
+		unit.spawn_shield = maxf(0.0, unit.spawn_shield - delta)
 		unit.in_cover = _unit_in_cover(unit) or _near_barricade(unit)
 		if unit.team == "player":
 			_tick_player(unit, delta)
@@ -2445,7 +2507,9 @@ func _update_units(delta: float) -> void:
 		if unit.team == "enemy":
 			# Enemy units in the player HQ zone damage the HQ
 			if unit.global_position.distance_to(hq_pos) < 3.5:
-				_hq_dmg_accum += HQ_DPS_PER_ENEMY * delta
+				var drain := minf(HQ_DPS_PER_ENEMY * delta, hq_drain_budget)
+				hq_drain_budget -= drain
+				_hq_dmg_accum += drain
 				if _hq_dmg_accum >= 1.0:
 					hq_hp = maxi(0, hq_hp - int(_hq_dmg_accum))
 					_hq_dmg_accum = fmod(_hq_dmg_accum, 1.0)
@@ -3019,6 +3083,7 @@ func _fire(shooter: Unit, target: Unit) -> void:
 		dmg = int(float(dmg) * (1.0 + 0.05 * minf(float(shooter.vet_kills) / 5.0, 3.0)))
 	target.take_damage(dmg)
 	if target.hp <= 0:
+		if _autotest and target.team == "player": _at_killers[shooter.kind] = int(_at_killers.get(shooter.kind, 0)) + 1
 		shooter.vet_kills += 1
 		_refresh_vet_stars(shooter)
 	_flash_hit(target)
@@ -3040,6 +3105,7 @@ func _fire(shooter: Unit, target: Unit) -> void:
 			if ou.global_position.distance_to(target.global_position) <= 2.2:
 				ou.take_damage(splash_dmg)
 				if ou.hp <= 0:
+					if _autotest and ou.team == "player": _at_killers[shooter.kind + "_splash"] = int(_at_killers.get(shooter.kind + "_splash", 0)) + 1
 					shooter.vet_kills += 1
 					_refresh_vet_stars(shooter)
 
@@ -3939,6 +4005,7 @@ func _show_endgame(victory: bool) -> void:
 		print("AUTOTEST: %s wave=%d kills=%d lost=%d hq=%d supplies=%d t=%.0fs" % [
 			"VICTORY" if victory else "DEFEAT", wave_num, kill_count, _units_lost, hq_hp, supplies,
 			Time.get_ticks_msec() / 1000.0])
+		print("AUTOTEST: player deaths by killer %s" % str(_at_killers))
 		get_tree().create_timer(1.0, true, false, true).timeout.connect(func()->void: get_tree().quit())
 	Engine.time_scale = 1.0   # always return to normal speed at end
 	_game_speed = 1.0
@@ -4342,7 +4409,7 @@ func _update_hud() -> void:
 	var cp_owned := 0
 	for cp in capture_points:
 		if cp.owner == "player": cp_owned += 1
-	var income_rate := int(INCOME_BASE + cp_owned * INCOME_PER_CP)
+	var income_rate := int(INCOME_BASE + cp_owned * INCOME_PER_CP + _catchup_income())
 	res_label.text = "SUPPLIES: %d  (+%d/s)" % [supplies, income_rate]
 	# Wave timer color coding
 	var t_left := maxi(0, int(wave_timer))
@@ -4822,9 +4889,10 @@ func _fire_mortar(pos: Vector3) -> void:
 	var delay := create_tween()
 	delay.tween_interval(0.85)
 	delay.tween_callback(func()->void:
+		if not game_active: return  # battle ended while the shell was in the air
 		_spawn_explosion(pos)
 		_cam.apply_shake(0.35)
-		var blast_dmg := 45 + randi() % 30
+		var blast_dmg := 45 + _rng.randi() % 30
 		for ou in units:
 			var e := ou as Unit
 			if e == null or e.hp <= 0 or e.team == "player": continue
