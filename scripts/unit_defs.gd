@@ -14,7 +14,7 @@ const UNIT_DEFS := {
 	# ── Enemy / Military — same archetypes, stronger stats ───────────────────
 	"soldier":   {"name":"SOLDIER",    "cost":0,   "hp":90,  "speed":2.5, "range":9.0,  "dmg_min":18,"dmg_max":32, "fire_rate":1.0,  "desc":""},
 	"e_gren":    {"name":"E.GRENADIER","cost":0,   "hp":90,  "speed":2.1, "range":11.0, "dmg_min":40,"dmg_max":65, "fire_rate":0.5,  "desc":""},
-	"e_sniper":  {"name":"E.SNIPER",   "cost":0,   "hp":65,  "speed":1.75,"range":24.0, "dmg_min":75,"dmg_max":105,"fire_rate":0.28, "desc":""},
+	"e_sniper":  {"name":"E.SNIPER",   "cost":0,   "hp":65,  "speed":1.75,"range":22.0, "dmg_min":75,"dmg_max":105,"fire_rate":0.28, "desc":""},
 	"e_mg":      {"name":"E.MG TEAM", "cost":0,   "hp":95,  "speed":1.55,"range":16.0, "dmg_min":22,"dmg_max":42, "fire_rate":1.1,  "desc":""},
 	"e_heavy":   {"name":"E.HEAVY",    "cost":0,   "hp":240, "speed":1.35,"range":10.0,"dmg_min":24,"dmg_max":40,"fire_rate":0.8,"desc":"Body-armoured assault trooper. Small arms barely scratch it."},
 }

@@ -35,6 +35,7 @@ var garrisoned: bool          = false
 var garrison_tile: Vector2i   = Vector2i(-1, -1)
 var garrison_pending: Vector2i = Vector2i(-1, -1)
 var vet_kills: int            = 0
+var spawn_shield: float     = 0.0 # seconds of reduced damage after deploying at the HQ
 var spawn_edge: int           = 0   # 0=NW, 1=North, 2=West, 3=East (for correct retreat dir)
 
 func setup(p_kind: String, p_team: String, def: Dictionary) -> void:
@@ -51,6 +52,8 @@ func setup(p_kind: String, p_team: String, def: Dictionary) -> void:
 	_refresh_hp_bar()
 
 func take_damage(amount: int) -> void:
+	if spawn_shield > 0.0:
+		amount = maxi(1, int(float(amount) * 0.4))
 	hp = max(0, hp - amount)
 	suppression = min(1.0, suppression + 0.25)
 	_refresh_hp_bar()

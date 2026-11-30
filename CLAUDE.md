@@ -99,10 +99,11 @@ world-at-war-godot/
 4. **game.tscn** → Core gameplay: units, waves, HUD, camera control
 
 ### Game Loop (game.gd)
-- **Wave spawning:** Enemies spawn on roads near the map edges every 60/50/40s (easy/normal/hard); later waves use more edges
+- **Wave spawning:** Enemies spawn on roads near the map edges every 60/50/40s (easy/normal/hard), plus `CARRYOVER_DELAY_PER_ENEMY` (3s, max 24s) per enemy still alive at launch; later waves use more edges
 - **Unit AI:** Movement pathfinding, cover seeking, suppression, garrison mechanics
-- **Supply system:** `INCOME_BASE` (8/s) + `INCOME_PER_CP` (5/s per capture point held) + `KILL_REWARD` per enemy type; start with 400
-- **HQ health:** Each enemy within 3.5 of the HQ drains `HQ_DPS_PER_ENEMY` (2 HP/s); 0 HP = loss
+- **Supply system:** `INCOME_BASE` (8/s) + `INCOME_PER_CP` (5/s per capture point held) + `KILL_REWARD` per enemy type + catch-up `INCOME_CATCHUP_PER_ENEMY` (2/s per enemy outnumbering your living units, max 16/s); start with 400
+- **HQ health:** Each enemy within 3.5 of the HQ drains `HQ_DPS_PER_ENEMY` (2 HP/s), total capped at `HQ_DPS_MAX` (6 HP/s); 0 HP = loss
+- **HQ defences:** HQ guns hit the nearest enemy within `HQ_GUN_RANGE` (14) every 1.6s, or 0.9s with fewer than 2 defenders nearby; units fresh from deploying take 40% damage for `DEPLOY_SHIELD_TIME` (4s)
 - **Final assault:** `FINAL_ASSAULT_DELAY` (20s) after the last wave timer expires, surviving enemies leave cover and rush the HQ
 - **Victory:** Survive 5 waves and defeat all enemies
 - **Modes:** Quick Play (globe → generate), Endless (toggle on globe; scaling waves), Campaign (`campaign_*.gd`: world map, briefings, debrief, stars)
