@@ -5,6 +5,7 @@ const Unit = preload("res://scripts/unit.gd")
 const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
 const CameraController = preload("res://scripts/game/camera_controller.gd")
 const WaveDirector = preload("res://scripts/game/wave_director.gd")
+const PathFinder = preload("res://scripts/game/pathfinder.gd")
 
 const _CHAR_MAN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Mannequin Character/characters/Mannequin_Medium.glb")
 const _CHAR_GEN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Animations/gltf/Rig_Medium/Rig_Medium_General.glb")
@@ -168,9 +169,6 @@ var _unit_count_lbl: Label       = null
 var _status_priority: int  = 0
 var _status_expires:  float = 0.0
 
-# A* path cache — tilemap never changes post-generation so paths are permanent
-var _path_cache: Dictionary = {}
-
 # Tutorial
 var _tut_layer:  CanvasLayer = null
 var _tut_step:   int         = 0
@@ -207,6 +205,7 @@ var _rng := RandomNumberGenerator.new()
 var _fog: FogMinimap = null
 var _cam: CameraController = null
 var _waves: WaveDirector = null
+var _paths: PathFinder = null
 
 func _ready() -> void:
 	_rng.seed = hash(str(_main().active_lat) + str(_main().active_lon))
@@ -222,6 +221,8 @@ func _ready() -> void:
 	_waves.name = "WaveDirector"
 	_waves.setup(self)
 	add_child(_waves)
+	_paths = PathFinder.new()
+	_paths.setup(self)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -1888,7 +1889,7 @@ func _nearest_passable_adjacent(r: int, c: int) -> Vector2i:
 		for dc: int in [-1, 0, 1]:
 			if dr == 0 and dc == 0: continue
 			var nr: int = r + dr; var nc: int = c + dc
-			if _is_passable(nr, nc): return Vector2i(nr, nc)
+			if _paths.is_passable(nr, nc): return Vector2i(nr, nc)
 	return Vector2i(-1, -1)
 
 func _order_garrison(tile: Vector2i) -> void:
@@ -1910,8 +1911,8 @@ func _order_garrison(tile: Vector2i) -> void:
 		var u := su as Unit
 		if u == null or u.hp <= 0 or u.garrisoned or u.team != "player": continue
 		if filled >= slots: break
-		_move_with_path(u, dest)
-		u.garrison_pending = tile   # set AFTER _move_with_path (which clears it)
+		_paths.move_with_path(u, dest)
+		u.garrison_pending = tile   # set AFTER _paths.move_with_path (which clears it)
 		filled += 1
 	if filled > 0:
 		_set_status("MOVING TO %s — %d UNIT(S)  |  TAP ✕ TO CANCEL" % [label, filled])
@@ -2578,7 +2579,7 @@ func _tick_player(u: Unit, delta: float) -> void:
 		_tick_mg_suppressing(u, delta)
 		return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 		# If unit just arrived and has a pending garrison order, execute it
 		if u.state == Unit.State.HOLDING and u.garrison_pending != Vector2i(-1, -1):
 			var pt := u.garrison_pending
@@ -2599,7 +2600,7 @@ func _tick_player(u: Unit, delta: float) -> void:
 			elif u.state == Unit.State.ATTACKING:
 				var any_enemy := _nearest_enemy(u, 999.0)
 				if any_enemy:
-					_move_with_path(u, any_enemy.global_position)
+					_paths.move_with_path(u, any_enemy.global_position)
 					u.attack_move = true
 				else:
 					u.state = Unit.State.HOLDING
@@ -2621,7 +2622,7 @@ func _tick_player(u: Unit, delta: float) -> void:
 				# Idle units walk to nearby building cover; this is what keeps them alive
 				var cp := _find_player_cover_pos(u, AUTO_COVER_RADIUS)
 				if cp != Vector3.ZERO:
-					_move_with_path(u, cp)
+					_paths.move_with_path(u, cp)
 	# Idle intelligence: facing, spacing, role-specific repositioning
 	if u.state == Unit.State.HOLDING:
 		_tick_player_idle(u, delta)
@@ -2639,7 +2640,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 		return
 	# Critically low HP: stochastic retreat toward spawn edge
 	if u.hp < int(float(u.hp_max) * 0.22) and u.state != Unit.State.MOVING and _rng.randf() < 0.008:
-		_move_with_path(u, _retreat_pos(u))
+		_paths.move_with_path(u, _retreat_pos(u))
 		return
 	# Opportunistic bunker: garrison in a nearby enemy-owned CP when not moving
 	if u.state != Unit.State.MOVING and _try_enemy_bunker(u):
@@ -2672,7 +2673,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 	if _enemy_cp_timer.has(u):
 		_enemy_cp_timer[u] = maxf(0.0, float(_enemy_cp_timer[u]) - delta)
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 	elif dist > u.attack_range * 0.8 or not can_see:
 		# Odd-ID soldiers contest capture points when not in direct combat
 		if u.get_instance_id() % 2 == 1:
@@ -2685,7 +2686,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 			var cp_dest: Vector3 = _enemy_cp_target.get(u, Vector3.ZERO)
 			if cp_dest != Vector3.ZERO and float(_enemy_cp_timer.get(u, 0.0)) > 0.0:
 				if u.global_position.distance_to(cp_dest) > 1.5:
-					_move_with_path(u, cp_dest)
+					_paths.move_with_path(u, cp_dest)
 				return
 		var flank_angle: float = float(_unit_flanks.get(u, 0.0))
 		var dir: Vector3 = (target.global_position - u.global_position).normalized()
@@ -2693,7 +2694,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 		var dest := u.global_position + dir * 3.0
 		dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 		dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-		_move_with_path(u, dest)
+		_paths.move_with_path(u, dest)
 
 ## Final assault: leave cover, shoot whatever is in range, otherwise march on the HQ.
 func _tick_enemy_final_assault(u: Unit, delta: float) -> void:
@@ -2705,12 +2706,12 @@ func _tick_enemy_final_assault(u: Unit, delta: float) -> void:
 		_fire(u, t)
 		return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 		return
 	var hq := Vector3(HQ_X, 0.0, HQ_Z)
 	if u.global_position.distance_to(hq) > 2.5:
 		var jitter := Vector3(_rng.randf_range(-1.5, 1.5), 0.0, _rng.randf_range(-1.5, 1.5))
-		_move_with_path(u, hq + jitter)
+		_paths.move_with_path(u, hq + jitter)
 
 func _pick_enemy_target(u: Unit) -> Unit:
 	var opp_team := "player" if u.team == "enemy" else "enemy"
@@ -2733,7 +2734,7 @@ func _tick_enemy_sniper(u: Unit, target: Unit, dist: float, delta: float) -> voi
 	if dist <= u.attack_range and u.fire_timer <= 0.0 and can_see:
 		_fire(u, target); return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta); return
+		_paths.step_path(u, delta); return
 	# Already at a good standoff position with LOS — hold
 	if can_see and dist >= u.attack_range * 0.5 and dist <= u.attack_range:
 		return
@@ -2741,14 +2742,14 @@ func _tick_enemy_sniper(u: Unit, target: Unit, dist: float, delta: float) -> voi
 	var dest := target.global_position - dir * (u.attack_range * 0.75)
 	dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 	dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-	_move_with_path(u, dest)
+	_paths.move_with_path(u, dest)
 
 func _tick_enemy_grenadier(u: Unit, target: Unit, dist: float, delta: float) -> void:
 	var can_see := _has_los(u.global_position, target.global_position)
 	if dist <= u.attack_range and u.fire_timer <= 0.0 and can_see:
 		_fire(u, target); return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 	if u.state != Unit.State.MOVING:
 		if dist < u.attack_range * 0.55:
 			# Too close — back up to ideal range
@@ -2756,7 +2757,7 @@ func _tick_enemy_grenadier(u: Unit, target: Unit, dist: float, delta: float) -> 
 			var dest := u.global_position + dir * 2.5
 			dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 			dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-			_move_with_path(u, dest)
+			_paths.move_with_path(u, dest)
 		elif dist > u.attack_range * 0.9 or not can_see:
 			var flank_angle: float = float(_unit_flanks.get(u, 0.0))
 			var dir := (target.global_position - u.global_position).normalized()
@@ -2764,14 +2765,14 @@ func _tick_enemy_grenadier(u: Unit, target: Unit, dist: float, delta: float) -> 
 			var dest := u.global_position + dir * 3.0
 			dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 			dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-			_move_with_path(u, dest)
+			_paths.move_with_path(u, dest)
 
 func _tick_enemy_mg(u: Unit, target: Unit, dist: float, delta: float) -> void:
 	var can_see := _has_los(u.global_position, target.global_position)
 	if dist <= u.attack_range and u.fire_timer <= 0.0 and can_see:
 		_fire(u, target); return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta); return
+		_paths.step_path(u, delta); return
 	if dist > u.attack_range * 0.7 or not can_see:
 		# MGs prefer to set up at capture points — tick their CP timer and route there
 		if _enemy_cp_timer.has(u):
@@ -2785,11 +2786,11 @@ func _tick_enemy_mg(u: Unit, target: Unit, dist: float, delta: float) -> void:
 		var cp_dest: Vector3 = _enemy_cp_target.get(u, Vector3.ZERO)
 		if cp_dest != Vector3.ZERO and float(_enemy_cp_timer.get(u, 0.0)) > 0.0:
 			if u.global_position.distance_to(cp_dest) > 1.5:
-				_move_with_path(u, cp_dest)
+				_paths.move_with_path(u, cp_dest)
 			return
 		var covered := _find_covered_advance_pos(u, target.global_position)
 		if covered != Vector3.ZERO:
-			_move_with_path(u, covered)
+			_paths.move_with_path(u, covered)
 		else:
 			var flank_angle: float = float(_unit_flanks.get(u, 0.0))
 			var dir := (target.global_position - u.global_position).normalized()
@@ -2797,7 +2798,7 @@ func _tick_enemy_mg(u: Unit, target: Unit, dist: float, delta: float) -> void:
 			var dest := u.global_position + dir * 3.0
 			dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 			dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-			_move_with_path(u, dest)
+			_paths.move_with_path(u, dest)
 
 func _find_covered_advance_pos(u: Unit, target_pos: Vector3) -> Vector3:
 	var sr := clampi(int((u.global_position.z + HALF) / TCELL), 0, TG-1)
@@ -2854,7 +2855,7 @@ func _tick_player_idle(u: Unit, delta: float) -> void:
 		new_pos.z = clampf(new_pos.z, -HALF + 0.5, HALF - 0.5)
 		var pnr := clampi(int((new_pos.z + HALF) / TCELL), 0, TG-1)
 		var pnc := clampi(int((new_pos.x + HALF) / TCELL), 0, TG-1)
-		if _is_passable(pnr, pnc):
+		if _paths.is_passable(pnr, pnc):
 			u.position = new_pos
 
 	if threat == null: return
@@ -2868,14 +2869,14 @@ func _tick_player_idle(u: Unit, delta: float) -> void:
 				var dest := u.global_position + dir2 * 2.5
 				dest.x = clampf(dest.x, -HALF + 0.5, HALF - 0.5)
 				dest.z = clampf(dest.z, -HALF + 0.5, HALF - 0.5)
-				_move_with_path(u, dest)
+				_paths.move_with_path(u, dest)
 		"sniper":
 			if threat_dist < 6.0:
 				var dir2 := (u.global_position - threat.global_position).normalized()
 				var dest := u.global_position + dir2 * 4.0
 				dest.x = clampf(dest.x, -HALF + 0.5, HALF - 0.5)
 				dest.z = clampf(dest.z, -HALF + 0.5, HALF - 0.5)
-				_move_with_path(u, dest)
+				_paths.move_with_path(u, dest)
 
 func _has_los(from_pos: Vector3, to_pos: Vector3) -> bool:
 	# Bresenham tile trace — returns false if any intermediate cell is TILE_BUILDING
@@ -3001,139 +3002,6 @@ func _world_pip(px: float, pz: float, poly: Array) -> bool:
 				inside = !inside
 		j = i
 	return inside
-
-func _is_passable(r: int, c: int) -> bool:
-	if r < 0 or r >= TG or c < 0 or c >= TG: return false
-	return tmap[r][c] != TILE_BUILDING and tmap[r][c] != TILE_WATER
-
-func _nearest_passable(r: int, c: int) -> Vector2i:
-	if _is_passable(r, c): return Vector2i(r, c)
-	for rad in range(1, 6):
-		for dr in range(-rad, rad+1):
-			for dc in range(-rad, rad+1):
-				if absi(dr) != rad and absi(dc) != rad: continue
-				var nr: int = r+dr; var nc: int = c+dc
-				if _is_passable(nr, nc): return Vector2i(nr, nc)
-	return Vector2i(clampi(r,0,TG-1), clampi(c,0,TG-1))
-
-func _heur(r1: int, c1: int, r2: int, c2: int) -> float:
-	return absf(float(r1-r2)) + absf(float(c1-c2))
-
-func _find_path(from_world: Vector3, to_world: Vector3) -> Array:
-	var fpr := _nearest_passable(clampi(int((from_world.z + HALF) / TCELL), 0, TG-1),
-								 clampi(int((from_world.x + HALF) / TCELL), 0, TG-1))
-	var fr: int = fpr.x; var fc: int = fpr.y
-	var tp := _nearest_passable(int((to_world.z + HALF) / TCELL), int((to_world.x + HALF) / TCELL))
-	var tr: int = tp.x; var tc: int = tp.y
-	if fr == tr and fc == tc: return [to_world]
-	# Cache by tile-pair key — tilemap is static after generation, so paths never stale
-	var cache_key := Vector2i(fr * TG + fc, tr * TG + tc)
-	if _path_cache.has(cache_key):
-		return (_path_cache[cache_key] as Array).duplicate()
-	var sk: int = fr*TG+fc; var goal_key: int = tr*TG+tc
-	var open_set: Array = [[_heur(fr,fc,tr,tc), 0.0, fr, fc]]
-	var g_cost:  Dictionary = {sk: 0.0}
-	var par_map: Dictionary = {}
-	var closed:  Dictionary = {}
-	var found: bool = false
-	while not open_set.is_empty():
-		var bi: int = 0
-		for i in range(1, open_set.size()):
-			if open_set[i][0] < open_set[bi][0]: bi = i
-		var node = open_set[bi]; open_set.remove_at(bi)
-		var nr: int = int(node[2]); var nc: int = int(node[3])
-		var key: int = nr*TG+nc
-		if closed.has(key): continue
-		closed[key] = true
-		if key == goal_key: found = true; break
-		for off in [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]:
-			var nnr: int = nr+int(off[0]); var nnc: int = nc+int(off[1])
-			if not _is_passable(nnr, nnc): continue
-			var nk: int = nnr*TG+nnc
-			if closed.has(nk): continue
-			var diagonal: bool = int(off[0]) != 0 and int(off[1]) != 0
-			var step: float = 1.414 if diagonal else 1.0
-			if diagonal:
-				var cn1: bool = _is_passable(nr + int(off[0]), nc)
-				var cn2: bool = _is_passable(nr, nc + int(off[1]))
-				if not cn1 or not cn2:
-					step *= 3.0  # heavily penalise corner-cutting past a building
-			match tmap[nnr][nnc]:
-				TILE_ROAD: step *= 0.5   # strongly prefer roads
-				TILE_TREE: step *= 1.4   # slow through vegetation
-			var ng: float = float(g_cost.get(key, 0.0)) + step
-			if not g_cost.has(nk) or ng < float(g_cost.get(nk, INF)):
-				g_cost[nk] = ng; par_map[nk] = key
-				open_set.append([ng + _heur(nnr,nnc,tr,tc), ng, nnr, nnc])
-	if not found:
-		# Return the closest reachable tile found so far instead of a blocked position
-		var best_key: int = -1; var best_dist: float = INF
-		for k in closed:
-			var kr: int = int(k) / TG; var kc: int = int(k) % TG
-			var d := _heur(kr, kc, tr, tc)
-			if d < best_dist: best_dist = d; best_key = int(k)
-		if best_key >= 0:
-			return [Vector3(_tx(best_key % TG), 0.0, _tz(best_key / TG))]
-		return [to_world]
-	var path_keys: Array = []
-	var cur: int = goal_key
-	while cur != sk and par_map.has(cur):
-		path_keys.push_front(cur); cur = int(par_map[cur])
-	var waypoints: Array = []
-	for pk in path_keys:
-		var pki: int = int(pk)
-		waypoints.append(Vector3(_tx(pki % TG), 0.0, _tz(pki / TG)))
-	# Final waypoint: use exact click pos only if that tile is passable, otherwise use snapped goal
-	var fw_r := clampi(int((to_world.z + HALF) / TCELL), 0, TG-1)
-	var fw_c := clampi(int((to_world.x + HALF) / TCELL), 0, TG-1)
-	if _is_passable(fw_r, fw_c):
-		waypoints.append(Vector3(to_world.x, 0.0, to_world.z))
-	else:
-		waypoints.append(Vector3(_tx(tc), 0.0, _tz(tr)))
-	# Store in cache (duplicate so callers can mutate their own copy)
-	_path_cache[cache_key] = waypoints.duplicate()
-	return waypoints
-
-func _move_with_path(u: Unit, dest: Vector3) -> void:
-	u.attack_move = false
-	u.garrison_pending = Vector2i(-1, -1)
-	_squad_speed.erase(u)
-	_squad_dest.erase(u)
-	var wp := _find_path(u.global_position, dest)
-	u.path = wp; u.path_idx = 0; u.state = Unit.State.MOVING
-
-func _step_path(u: Unit, delta: float) -> void:
-	var spd: float = _squad_speed.get(u, u.speed) if _squad_speed.has(u) else u.speed
-	if u.path.is_empty() or u.path_idx >= u.path.size():
-		# Squad move: walk the short distance from the shared wp to the individual formation slot
-		if _squad_dest.has(u):
-			var slot: Vector3 = _squad_dest[u]; slot.y = 0.0
-			var here2 := u.global_position; here2.y = 0.0
-			if here2.distance_to(slot) > 0.25:
-				var d2 := (slot - here2).normalized()
-				var next2 := here2 + d2 * spd * delta
-				var snr := clampi(int((next2.z + HALF) / TCELL), 0, TG-1)
-				var snc := clampi(int((next2.x + HALF) / TCELL), 0, TG-1)
-				if _is_passable(snr, snc):
-					u.position = Vector3(next2.x, 0.0, next2.z)
-					u.rotation.y = atan2(d2.x, d2.z)
-				else:
-					_squad_speed.erase(u); _squad_dest.erase(u)
-				return
-			_squad_speed.erase(u); _squad_dest.erase(u)
-		u.state = Unit.State.HOLDING; return
-	var wp: Vector3 = u.path[u.path_idx]
-	wp.y = 0.0
-	var here := u.global_position; here.y = 0.0
-	var dist: float = here.distance_to(wp)
-	if dist < 0.22:
-		u.path_idx += 1
-		if u.path_idx >= u.path.size(): u.state = Unit.State.HOLDING
-		return
-	var dir: Vector3 = (wp - here).normalized()
-	u.position += dir * spd * delta
-	u.position.y = 0.0
-	u.rotation.y = atan2(dir.x, dir.z)
 
 func _fire(shooter: Unit, target: Unit) -> void:
 	if not _has_los(shooter.global_position, target.global_position): return
@@ -3302,7 +3170,7 @@ func _issue_attack_move(wp: Vector3) -> void:
 	var positions := _assign_formation(alive, wp)
 	for i in alive.size():
 		var su := alive[i] as Unit
-		_move_with_path(su, positions[i] as Vector3)
+		_paths.move_with_path(su, positions[i] as Vector3)
 		su.attack_move = true
 	var count := alive.size()
 	var lbl: String = UNIT_DEFS[(alive[0] as Unit).kind].name if count == 1 else "%d units" % count
@@ -3826,7 +3694,7 @@ func _cmd_cancel() -> void:
 func _snap_passable(pos: Vector3) -> Vector3:
 	var r := clampi(int((pos.z + HALF) / TCELL), 0, TG - 1)
 	var c := clampi(int((pos.x + HALF) / TCELL), 0, TG - 1)
-	var rc := _nearest_passable(r, c)
+	var rc := _paths.nearest_passable(r, c)
 	return Vector3(_tx(rc.y), 0.0, _tz(rc.x))
 
 func _assign_formation(alive: Array, wp: Vector3) -> Array:
@@ -3870,7 +3738,7 @@ func _issue_move_group(wp: Vector3) -> void:
 		if su != null and su.hp > 0: alive.append(su)
 	if alive.is_empty(): return
 	if alive.size() == 1:
-		_move_with_path(alive[0] as Unit, wp)
+		_paths.move_with_path(alive[0] as Unit, wp)
 	else:
 		# Squad move: all units travel to the same point at the slowest unit's speed,
 		# then each walks to its individual formation slot on arrival.
@@ -3884,7 +3752,7 @@ func _issue_move_group(wp: Vector3) -> void:
 		var slots := _assign_formation(alive, wp)
 		for i in alive.size():
 			var su := alive[i] as Unit
-			_move_with_path(su, wp)       # clears old squad state, starts path to shared wp
+			_paths.move_with_path(su, wp)       # clears old squad state, starts path to shared wp
 			_squad_speed[su] = squad_spd  # override speed after path is set
 			_squad_dest[su]  = slots[i]   # formation slot to occupy on arrival
 	var count := alive.size()
@@ -4933,7 +4801,7 @@ func _cmd_retreat() -> void:
 	var positions := _assign_formation(alive, hq_pos)
 	for i in alive.size():
 		var su := alive[i] as Unit
-		_move_with_path(su, positions[i] as Vector3)
+		_paths.move_with_path(su, positions[i] as Vector3)
 	_set_status("RETREATING TO HQ — %d UNIT(S)" % alive.size())
 
 func _cmd_mortar() -> void:
