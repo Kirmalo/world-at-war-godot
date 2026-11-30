@@ -2,7 +2,7 @@ extends RefCounted
 class_name UnitDefs
 
 # Canonical unit stat definitions and wave templates.
-# game.gd references these via local const aliases at the top of the file.
+# game.gd aliases these (UNIT_DEFS / WAVE_DEFS / CP_DEFS) — edit stats here only.
 
 const UNIT_DEFS := {
 	# ── Player / Militia ──────────────────────────────────────────────────────

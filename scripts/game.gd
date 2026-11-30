@@ -2,6 +2,10 @@ extends Node3D
 
 # Preload forces unit.gd to compile before this script parses its type annotations
 const Unit = preload("res://scripts/unit.gd")
+const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
+const CameraController = preload("res://scripts/game/camera_controller.gd")
+const WaveDirector = preload("res://scripts/game/wave_director.gd")
+const PathFinder = preload("res://scripts/game/pathfinder.gd")
 
 const _CHAR_MAN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Mannequin Character/characters/Mannequin_Medium.glb")
 const _CHAR_GEN  := preload("res://assets/units/KayKit_Character_Animations_1.1/Animations/gltf/Rig_Medium/Rig_Medium_General.glb")
@@ -17,35 +21,12 @@ const _SHADER_WATER        := preload("res://shaders/water.gdshader")
 const _SHADER_TREE_CROWN   := preload("res://shaders/tree_crown.gdshader")
 const _SHADER_TREE_CONIFER := preload("res://shaders/tree_conifer.gdshader")
 const _SHADER_ZONE_PULSE   := preload("res://shaders/zone_pulse.gdshader")
-const _SHADER_FOG          := preload("res://shaders/fog.gdshader")
 
 # ── UNIT DEFINITIONS ──────────────────────────────────────────
-# Player units are MILITIA — local defenders, cheap, weaker individually
-# Enemy units are MILITARY — invading force, better equipped
-const UNIT_DEFS := {
-	# Player / Militia
-	"militia":   {"name":"MILITIA",    "cost":75,  "hp":65,  "speed":2.3,"range":7.0, "dmg_min":12,"dmg_max":26,"fire_rate":1.1,"desc":"Civilian defender. Weak alone, deadly en masse.","ability":"BARRICADE"},
-	"grenadier": {"name":"GRENADIER",  "cost":130, "hp":80,  "speed":2.1,"range":9.0, "dmg_min":35,"dmg_max":60,"fire_rate":0.55,"desc":"Explosive specialist. Area suppression.","ability":"GRENADE"},
-	"sniper":    {"name":"SNIPER",     "cost":200, "hp":65,  "speed":1.85,"range":22.0,"dmg_min":70,"dmg_max":100,"fire_rate":0.3,"desc":"One shot, one kill. Long range.","ability":"OVERWATCH"},
-	"mg_team":   {"name":"MG TEAM",   "cost":195, "hp":90,  "speed":1.4,"range":14.0,"dmg_min":20,"dmg_max":40,"fire_rate":1.1,"desc":"Sustained fire. Suppresses enemies.","ability":"SUPR.FIRE"},
-	"medic":     {"name":"MEDIC",     "cost":150, "hp":55,  "speed":2.6,"range":5.0, "dmg_min":4, "dmg_max":10,"fire_rate":0.8,"desc":"Auto-heals injured friendlies within 3.5 units.","ability":"STIMPACK"},
-	# Enemy / Military — same archetypes, stronger stats
-	"soldier":   {"name":"SOLDIER",    "cost":0,   "hp":90,  "speed":2.5,"range":9.0, "dmg_min":18,"dmg_max":32,"fire_rate":1.0,"desc":""},
-	"e_gren":    {"name":"E.GRENADIER","cost":0,   "hp":90,  "speed":2.1,"range":11.0,"dmg_min":40,"dmg_max":65,"fire_rate":0.5,"desc":""},
-	"e_sniper":  {"name":"E.SNIPER",   "cost":0,   "hp":65,  "speed":1.75,"range":24.0,"dmg_min":75,"dmg_max":105,"fire_rate":0.28,"desc":""},
-	"e_mg":      {"name":"E.MG TEAM", "cost":0,   "hp":95,  "speed":1.55,"range":16.0,"dmg_min":22,"dmg_max":42,"fire_rate":1.1,"desc":""},
-	"e_heavy":   {"name":"E.HEAVY",    "cost":0,   "hp":240, "speed":1.35,"range":10.0,"dmg_min":24,"dmg_max":40,"fire_rate":0.8,"desc":"Body-armoured assault trooper. Small arms barely scratch it."},
-}
-
-const WAVE_DEFS := [
-	["soldier","soldier","soldier","soldier","soldier"],
-	["soldier","soldier","soldier","e_gren","soldier","soldier"],
-	["soldier","e_gren","soldier","e_sniper","soldier","soldier","e_mg"],
-	["soldier","e_gren","e_sniper","e_mg","soldier","e_heavy","e_gren","soldier"],
-	["e_mg","e_gren","e_sniper","e_heavy","soldier","e_gren","e_mg","soldier","e_sniper","e_heavy"],
-]
-
-const CP_DEFS := [Vector2(0.0,-6.0), Vector2(-9.0,4.0), Vector2(9.0,1.0)]
+# Single source of truth lives in unit_defs.gd (class UnitDefs); edit stats there.
+const UNIT_DEFS := UnitDefs.UNIT_DEFS
+const WAVE_DEFS := UnitDefs.WAVE_DEFS
+const CP_DEFS   := UnitDefs.CP_DEFS
 
 # ── WORLD CONSTANTS ───────────────────────────────────────────
 const TG    := 20
@@ -89,7 +70,6 @@ var deploying_kind: String = ""
 var supplies: int      = 400
 var wave_num: int      = 0
 var wave_timer: float  = 50.0
-var _wave_cap: int     = 0    # 0 = full WAVE_DEFS; set from main.campaign_wave_cap
 var _endless_mode: bool = false  # set from main.endless_mode
 var game_active: bool  = false
 var kill_count: int    = 0
@@ -103,7 +83,6 @@ const KILL_REWARD := {"soldier": 10, "e_gren": 15, "e_mg": 15, "e_sniper": 20, "
 # Heavy armour: rifles/MGs do this fraction of damage; grenades, snipers and mortar do full
 const HEAVY_ARMOR_MOD := 0.35
 const ARMOR_PIERCING := ["grenadier", "sniper", "e_gren", "e_sniper"]
-const FINAL_ASSAULT_DELAY := 20.0  # seconds after the last wave timer expires before stragglers rush the HQ
 var _final_assault: bool = false
 var _hq_dmg_accum: float = 0.0   # fractional HQ damage carried between frames
 const HQ_DPS_PER_ENEMY := 2.0     # HQ HP lost per second per enemy inside the HQ zone
@@ -115,11 +94,7 @@ var _pause_overlay:  ColorRect   = null
 var _pause_panel:    Control     = null
 var _settings_panel: Control     = null
 
-# Camera
-# Open framed on the whole board, nudged toward the HQ (south-east) so the deploy zone is in view
-var cam_target: Vector3 = Vector3(3.0, 0.0, 5.0)
-var cam_zoom: float     = 40.0
-var cam_yaw: float      = 0.0
+# Camera input state (target/zoom/yaw and shake live in scripts/game/camera_controller.gd)
 var _drag_on: bool      = false
 var _drag_lx: float     = 0.0
 var _drag_ly: float     = 0.0
@@ -146,9 +121,6 @@ var _sel_box: Panel     = null
 var _rdrag_moved: bool  = false
 var _rdrag_sx: float    = 0.0
 var _rdrag_sy: float    = 0.0
-# Screen shake
-var _shake_intensity: float = 0.0
-var _shake_timer: float     = 0.0
 var _hq_alarm_timer: float  = 0.0
 var _unit_flanks:    Dictionary = {}  # enemy Unit -> persistent lateral angle (radians)
 var _unit_aps:       Dictionary = {}  # Unit -> AnimationPlayer
@@ -177,19 +149,12 @@ var _retreat_btn:     Button           = null
 var _vet_star_nodes:  Dictionary       = {}    # Unit -> Node3D star indicator
 var _grenade_cursor:  MeshInstance3D   = null  # AoE preview circle in grenade mode
 var _is_touch_device: bool             = false
-var _mm_cp_dots:      Array            = []    # ColorRect dots for CP ownership on minimap
 var _mg_deploy_timers: Dictionary      = {}    # Unit -> float (time until MG can fire after stopping)
 var _squad_speed: Dictionary = {}  # Unit -> float  (governed speed during group move)
 var _squad_dest:  Dictionary = {}  # Unit -> Vector3 (individual formation slot to reach on arrival)
 var _ability_btn: Button      = null
 var _barricades:  Array       = []  # Array of {node: MeshInstance3D, pos: Vector3}
-# Minimap
-var _mm_layer:    CanvasLayer = null
-var _mm_panel:    Control     = null
-var _mm_cam_rect: ColorRect   = null
-var _mm_dots:     Dictionary  = {}
 var _suppression_overlay: ColorRect = null
-var _wave_clear_notified: int = 0
 var _env_ref: Environment    = null
 var _on_mobile: bool         = false
 var _elapsed_sec: float      = 0.0
@@ -204,9 +169,6 @@ var _unit_count_lbl: Label       = null
 var _status_priority: int  = 0
 var _status_expires:  float = 0.0
 
-# A* path cache — tilemap never changes post-generation so paths are permanent
-var _path_cache: Dictionary = {}
-
 # Tutorial
 var _tut_layer:  CanvasLayer = null
 var _tut_step:   int         = 0
@@ -214,14 +176,6 @@ var _tut_active: bool        = false
 
 # Capture points
 var capture_points: Array = []
-
-# Fog of war
-const VISION_R      := 5   # default vision radius in tmap tiles
-const VISION_R_SNIP := 9   # sniper vision
-var fog:      Array          = []
-var _fog_mesh: MeshInstance3D = null
-var _fog_img:  Image          = null
-var _fog_tex:  ImageTexture   = null
 
 # Material cache
 var _mats: Dictionary = {}
@@ -247,8 +201,28 @@ var _decal_tex:      ImageTexture            = null
 # RNG seeded per-map
 var _rng := RandomNumberGenerator.new()
 
+# Subsystems (scripts/game/*.gd) — children of this node, back-referencing it
+var _fog: FogMinimap = null
+var _cam: CameraController = null
+var _waves: WaveDirector = null
+var _paths: PathFinder = null
+
 func _ready() -> void:
 	_rng.seed = hash(str(_main().active_lat) + str(_main().active_lon))
+	_fog = FogMinimap.new()
+	_fog.name = "FogMinimap"
+	_fog.setup(self)
+	add_child(_fog)
+	_cam = CameraController.new()
+	_cam.name = "CameraController"
+	_cam.setup(self)
+	add_child(_cam)
+	_waves = WaveDirector.new()
+	_waves.name = "WaveDirector"
+	_waves.setup(self)
+	add_child(_waves)
+	_paths = PathFinder.new()
+	_paths.setup(self)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -269,12 +243,12 @@ func _do_ready_async() -> void:
 	_init_capture_points()
 	await get_tree().process_frame
 	_setup_hud()
-	_build_incoming_markers()
+	_waves.build_incoming_markers()
 	_build_pause_menu()
 	_build_marquee()
-	_build_minimap()
+	_fog.build_minimap()
 	await get_tree().process_frame
-	_init_fog()
+	_fog.init_fog()
 	_init_effect_mats()
 	# Apply difficulty to starting conditions
 	var _diff := (_main().get("difficulty") as String) if _main().has_method("get") else "normal"
@@ -283,14 +257,14 @@ func _do_ready_async() -> void:
 		"hard": supplies = 225; wave_timer = 40.0
 	# Apply campaign wave cap (0 = no cap / use full WAVE_DEFS)
 	var _cap_raw = _main().get("campaign_wave_cap")
-	_wave_cap = int(_cap_raw) if _cap_raw != null else 0
+	_waves.wave_cap = int(_cap_raw) if _cap_raw != null else 0
 	# Endless mode: escalating waves, no victory condition
 	var _em_raw = _main().get("endless_mode")
 	_endless_mode = bool(_em_raw) if _em_raw != null else false
 	# Phones: the whole-board overview leaves units ~25 px wide; open on the HQ half
 	if _on_mobile:
-		cam_target = Vector3(8.0, 0.0, 8.0)
-		cam_zoom = 28.0
+		_cam.target = Vector3(8.0, 0.0, 8.0)
+		_cam.zoom = 28.0
 	game_active = true
 	_set_status("DEFEND THE NEIGHBORHOOD  |  TAP TO SELECT AND COMMAND")
 	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
@@ -1915,7 +1889,7 @@ func _nearest_passable_adjacent(r: int, c: int) -> Vector2i:
 		for dc: int in [-1, 0, 1]:
 			if dr == 0 and dc == 0: continue
 			var nr: int = r + dr; var nc: int = c + dc
-			if _is_passable(nr, nc): return Vector2i(nr, nc)
+			if _paths.is_passable(nr, nc): return Vector2i(nr, nc)
 	return Vector2i(-1, -1)
 
 func _order_garrison(tile: Vector2i) -> void:
@@ -1937,8 +1911,8 @@ func _order_garrison(tile: Vector2i) -> void:
 		var u := su as Unit
 		if u == null or u.hp <= 0 or u.garrisoned or u.team != "player": continue
 		if filled >= slots: break
-		_move_with_path(u, dest)
-		u.garrison_pending = tile   # set AFTER _move_with_path (which clears it)
+		_paths.move_with_path(u, dest)
+		u.garrison_pending = tile   # set AFTER _paths.move_with_path (which clears it)
 		filled += 1
 	if filled > 0:
 		_set_status("MOVING TO %s — %d UNIT(S)  |  TAP ✕ TO CANCEL" % [label, filled])
@@ -2087,7 +2061,7 @@ func spawn_unit(kind: String, team: String, px: float, pz: float) -> Unit:
 	var _cached_ap := _find_unit_ap(u)
 	if _cached_ap: _unit_aps[u] = _cached_ap
 	units.append(u)
-	_add_mm_dot(u)
+	_fog.add_mm_dot(u)
 	return u
 
 func _build_unit_mesh(u: Unit, kind: String, team: String) -> void:
@@ -2420,8 +2394,8 @@ func _attach_weapon(skeleton: Skeleton3D, kind: String) -> void:
 # ── GAME LOOP ──────────────────────────────────────────────────
 
 func _process(delta: float) -> void:
-	_update_camera(delta)
-	_update_minimap()
+	_cam.update(delta)
+	_fog.update_minimap()
 	# Grenade AoE cursor tracks mouse in grenade mode (hidden on touch devices)
 	if _grenade_cursor:
 		var in_grenade := cur_mode == "grenade" and game_active and not game_paused and not _is_touch_device
@@ -2434,208 +2408,11 @@ func _process(delta: float) -> void:
 	if not game_active or game_paused: return
 	_elapsed_sec += delta
 	_tick_status(delta)
-	_update_wave(delta)
+	_waves.update_wave(delta)
 	_update_units(delta)
-	_update_fog()
+	_fog.update_fog()
 	_update_capture_points(delta)
 	_update_hud()
-
-func _effective_wave_count() -> int:
-	if _wave_cap > 0:
-		return mini(_wave_cap, WAVE_DEFS.size())
-	return WAVE_DEFS.size()
-
-func _update_wave(delta: float) -> void:
-	wave_timer -= delta
-	var eff_waves := _effective_wave_count()
-	# Clear bonus: cap wait to 10s once the field is clear
-	# In endless mode this applies every wave; in normal mode only while waves remain.
-	var more_waves := _endless_mode or wave_num < eff_waves
-	if wave_num > 0 and more_waves and wave_timer > 10.0:
-		var has_enemies := false
-		for u in units:
-			var ue := u as Unit
-			if ue != null and ue.team == "enemy" and ue.hp > 0:
-				has_enemies = true; break
-		if not has_enemies:
-			wave_timer = 10.0
-			if _wave_clear_notified < wave_num:
-				_wave_clear_notified = wave_num
-				_flash_wave_clear(wave_num)
-	if wave_timer <= 0.0 and more_waves:
-		_launch_wave()
-		match (_main().get("difficulty") as String):
-			"easy": wave_timer = 60.0
-			"hard": wave_timer = 40.0
-			_:      wave_timer = 50.0
-	elif not _endless_mode and wave_num >= eff_waves:
-		# Normal/campaign: victory when last wave is cleared
-		var enemies_left := units.filter(func(u): return (u as Unit) != null and (u as Unit).team == "enemy" and (u as Unit).hp > 0)
-		if enemies_left.is_empty():
-			_show_endgame(true)
-		elif not _final_assault and wave_timer <= -FINAL_ASSAULT_DELAY:
-			# Stragglers dug into bunkers would otherwise stall the last wave forever
-			_final_assault = true
-			if _autotest: print("AUTOTEST: final assault, %d enemies left" % enemies_left.size())
-			_set_status("FINAL ASSAULT — REMAINING ENEMIES ARE RUSHING THE HQ!", STATUS_CRITICAL)
-			Sounds.play("wave_alarm", 0.0)
-
-func _find_road_near(wx: float, wz: float, max_r: int = 5) -> Vector3:
-	var col0 := clampi(int((wx + HALF) / TCELL), 0, TG - 1)
-	var row0 := clampi(int((wz + HALF) / TCELL), 0, TG - 1)
-	for radius in range(0, max_r + 1):
-		for dr in range(-radius, radius + 1):
-			for dc in range(-radius, radius + 1):
-				if radius > 0 and abs(dr) != radius and abs(dc) != radius: continue
-				var r := row0 + dr; var c := col0 + dc
-				if r < 0 or r >= TG or c < 0 or c >= TG: continue
-				if tmap[r][c] == TILE_ROAD:
-					return Vector3(_tx(c), 0.0, _tz(r))
-	return Vector3(wx, 0.0, wz)
-
-func _gen_endless_wave(w: int) -> Array:
-	# Generates an escalating wave for wave index w (0-based) beyond WAVE_DEFS.
-	# overflow=0 → 5 units / 30% elite; each overflow adds 2 units and +7% elites.
-	var overflow := w - WAVE_DEFS.size()
-	var count    := 5 + overflow * 2
-	var elite    := minf(0.80, 0.30 + overflow * 0.07)
-	var kinds    := ["e_mg", "e_gren", "e_sniper"]
-	if overflow >= 1: kinds.append("e_heavy")
-	var result: Array = []
-	for _i in count:
-		result.append(kinds[_rng.randi() % kinds.size()] if _rng.randf() < elite else "soldier")
-	return result
-
-## How many spawn edges wave number `wn` (1-based) attacks from.
-func _edge_count_for(wn: int) -> int:
-	return mini(1 + (wn - 1) / 2, 4)
-
-## Representative on-board point for each spawn edge (matches _wave_spawn_pos).
-func _edge_marker_pos(edge: int) -> Vector3:
-	match edge:
-		0: return Vector3(-HQ_X, 0.0, -HQ_Z)
-		1: return Vector3(0.0, 0.0, -HALF + 2.0)
-		2: return Vector3(-HALF + 2.0, 0.0, 0.0)
-		_: return Vector3(HALF - 2.0, 0.0, 0.0)
-
-const INCOMING_WARN_SECS := 15.0   # show spawn-edge markers this long before a wave
-var _incoming_markers: Array[Node3D] = []
-var _markers_shown: bool = false
-
-func _build_incoming_markers() -> void:
-	for edge in 4:
-		var root := Node3D.new()
-		root.position = _edge_marker_pos(edge)
-		root.visible = false
-		# Downward-pointing red arrow hovering over the spawn edge (a Label3D here never
-		# rendered under the fog overlay; a mesh with the same material path as the ring does)
-		var arrow_m := PrismMesh.new()
-		arrow_m.size = Vector3(3.0, 3.0, 0.35)
-		# Billboarding discards node rotation/negative scale, so bake the flip into the mesh
-		var flipped := ArrayMesh.new()
-		var arrs := arrow_m.get_mesh_arrays()
-		var verts: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
-		for vi in verts.size():
-			verts[vi].y = -verts[vi].y
-		arrs[Mesh.ARRAY_VERTEX] = verts
-		flipped.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrs)
-		var arrow_mat := StandardMaterial3D.new()
-		arrow_mat.albedo_color = Color(1.0, 0.22, 0.15, 0.95)
-		arrow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		arrow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		arrow_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED   # full billboard: no foreshortening from the top-down camera
-		arrow_mat.disable_fog = true
-		arrow_mat.no_depth_test = true
-		arrow_mat.render_priority = 127
-		arrow_mat.cull_mode = BaseMaterial3D.CULL_DISABLED   # flipped vertices reverse the winding
-		var arrow := MeshInstance3D.new(); arrow.mesh = flipped
-		arrow.set_surface_override_material(0, arrow_mat)
-		arrow.position = Vector3(0.0, 3.2, 0.0)
-		arrow.name = "Arrow"
-		root.add_child(arrow)
-		var ring_m := TorusMesh.new()
-		ring_m.inner_radius = 2.2; ring_m.outer_radius = 2.6; ring_m.ring_segments = 32
-		var ring_mat := StandardMaterial3D.new()
-		ring_mat.albedo_color = Color(1.0, 0.22, 0.15, 0.7)
-		ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		ring_mat.disable_fog = true
-		ring_mat.no_depth_test = true
-		ring_mat.render_priority = 127
-		var ring := MeshInstance3D.new(); ring.mesh = ring_m
-		ring.set_surface_override_material(0, ring_mat)
-		ring.position.y = 0.6   # just above the fog-of-war plane (y=0.5)
-		root.add_child(ring)
-		add_child(root)
-		_incoming_markers.append(root)
-
-func _update_incoming_markers() -> void:
-	if _incoming_markers.is_empty(): return
-	var more := _endless_mode or wave_num < _effective_wave_count()
-	var show := game_active and more and wave_timer <= INCOMING_WARN_SECS
-	var next_edges := _edge_count_for(wave_num + 1)
-	if _autotest and show != _markers_shown:
-		print("AUTOTEST: incoming markers %s (next wave %d, %d edge(s))" % ["ON" if show else "OFF", wave_num + 1, next_edges])
-	_markers_shown = show
-	var pulse := 0.75 + 0.25 * sin(Time.get_ticks_msec() * 0.008)
-	for edge in _incoming_markers.size():
-		var m := _incoming_markers[edge]
-		m.visible = show and edge < next_edges
-		if m.visible:
-			var arrow := m.get_node("Arrow") as MeshInstance3D
-			arrow.position.y = 3.2 + 0.5 * sin(Time.get_ticks_msec() * 0.006)
-			arrow.scale = Vector3.ONE * pulse
-
-func _launch_wave() -> void:
-	var w := wave_num  # capture before increment for generation + scaling
-	var base_kinds: Array
-	if _endless_mode and w >= WAVE_DEFS.size():
-		base_kinds = _gen_endless_wave(w)
-	else:
-		base_kinds = WAVE_DEFS[w].duplicate()
-	wave_num += 1
-	# Wave variance: randomly add or remove one soldier (skip for generated endless waves)
-	var diff := _main().get("difficulty") as String
-	if not (_endless_mode and w >= WAVE_DEFS.size()):
-		var variance: int = _rng.randi_range(-1, 1)
-		if diff == "easy":   variance -= 1
-		elif diff == "hard": variance += 1
-		if variance > 0:
-			base_kinds.append("soldier")
-		elif variance < 0 and base_kinds.size() > 2:
-			base_kinds.remove_at(_rng.randi() % base_kinds.size())
-	Sounds.play("wave_alarm", 0.0)
-	_set_status("ENEMY ADVANCE — WAVE %d INCOMING!" % wave_num, STATUS_CRITICAL)
-	_flash_wave_banner(wave_num)
-	if _autotest: print("AUTOTEST: wave %d launched (%d units, kinds=%s)" % [wave_num, base_kinds.size(), str(base_kinds)])
-	# Later waves attack from more edges: wave 1-2 = 1, 3-4 = 2, 5+ = 4
-	var edge_count: int = _edge_count_for(wave_num)
-	# Endless: +10% HP per overflow wave beyond the 5 base waves
-	var endless_scale := 1.0
-	if _endless_mode and w >= WAVE_DEFS.size():
-		endless_scale = 1.0 + float(w - WAVE_DEFS.size()) * 0.10
-	for i in base_kinds.size():
-		var edge_idx: int = i % edge_count
-		var sp := _wave_spawn_pos(edge_idx)
-		var u := spawn_unit(str(base_kinds[i]), "enemy", sp.x, sp.z)
-		if u != null:
-			u.spawn_edge = edge_idx
-			# Difficulty + endless HP scaling
-			var hp_scale := endless_scale
-			if diff == "easy":   hp_scale *= 0.75
-			elif diff == "hard": hp_scale *= 1.25
-			if hp_scale != 1.0:
-				u.hp = maxi(1, int(float(u.hp) * hp_scale))
-				u.hp_max = u.hp
-			_unit_flanks[u] = _rng.randf_range(-0.55, 0.55)
-
-func _wave_spawn_pos(edge: int) -> Vector3:
-	var j: float = (_rng.randf() - 0.5) * 14.0
-	match edge:
-		0: return _find_road_near(-HQ_X + (_rng.randf()-0.5)*8.0, -HQ_Z + (_rng.randf()-0.5)*8.0)  # NW corner
-		1: return _find_road_near(j, -HALF + 1.0 + _rng.randf()*3.0)                               # North edge
-		2: return _find_road_near(-HALF + 1.0 + _rng.randf()*3.0, j)                               # West edge
-		_: return _find_road_near(HALF  - 1.0 - _rng.randf()*3.0, j)                               # East edge
 
 func _retreat_pos(u: Unit) -> Vector3:
 	var jitter := Vector3(_rng.randf_range(-4.0, 4.0), 0.0, _rng.randf_range(-4.0, 4.0))
@@ -2704,9 +2481,7 @@ func _update_units(delta: float) -> void:
 		if unit == sel_unit:
 			sel_unit = sel_units[0] as Unit if not sel_units.is_empty() else null
 			_update_unit_info()
-		if _mm_dots.has(unit):
-			var dot = _mm_dots[unit]; _mm_dots.erase(unit)
-			if is_instance_valid(dot): dot.queue_free()
+		_fog.remove_mm_dot(unit)
 		units.erase(unit)
 		_death_effect(unit)
 
@@ -2804,7 +2579,7 @@ func _tick_player(u: Unit, delta: float) -> void:
 		_tick_mg_suppressing(u, delta)
 		return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 		# If unit just arrived and has a pending garrison order, execute it
 		if u.state == Unit.State.HOLDING and u.garrison_pending != Vector2i(-1, -1):
 			var pt := u.garrison_pending
@@ -2825,7 +2600,7 @@ func _tick_player(u: Unit, delta: float) -> void:
 			elif u.state == Unit.State.ATTACKING:
 				var any_enemy := _nearest_enemy(u, 999.0)
 				if any_enemy:
-					_move_with_path(u, any_enemy.global_position)
+					_paths.move_with_path(u, any_enemy.global_position)
 					u.attack_move = true
 				else:
 					u.state = Unit.State.HOLDING
@@ -2847,7 +2622,7 @@ func _tick_player(u: Unit, delta: float) -> void:
 				# Idle units walk to nearby building cover; this is what keeps them alive
 				var cp := _find_player_cover_pos(u, AUTO_COVER_RADIUS)
 				if cp != Vector3.ZERO:
-					_move_with_path(u, cp)
+					_paths.move_with_path(u, cp)
 	# Idle intelligence: facing, spacing, role-specific repositioning
 	if u.state == Unit.State.HOLDING:
 		_tick_player_idle(u, delta)
@@ -2865,7 +2640,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 		return
 	# Critically low HP: stochastic retreat toward spawn edge
 	if u.hp < int(float(u.hp_max) * 0.22) and u.state != Unit.State.MOVING and _rng.randf() < 0.008:
-		_move_with_path(u, _retreat_pos(u))
+		_paths.move_with_path(u, _retreat_pos(u))
 		return
 	# Opportunistic bunker: garrison in a nearby enemy-owned CP when not moving
 	if u.state != Unit.State.MOVING and _try_enemy_bunker(u):
@@ -2898,7 +2673,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 	if _enemy_cp_timer.has(u):
 		_enemy_cp_timer[u] = maxf(0.0, float(_enemy_cp_timer[u]) - delta)
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 	elif dist > u.attack_range * 0.8 or not can_see:
 		# Odd-ID soldiers contest capture points when not in direct combat
 		if u.get_instance_id() % 2 == 1:
@@ -2911,7 +2686,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 			var cp_dest: Vector3 = _enemy_cp_target.get(u, Vector3.ZERO)
 			if cp_dest != Vector3.ZERO and float(_enemy_cp_timer.get(u, 0.0)) > 0.0:
 				if u.global_position.distance_to(cp_dest) > 1.5:
-					_move_with_path(u, cp_dest)
+					_paths.move_with_path(u, cp_dest)
 				return
 		var flank_angle: float = float(_unit_flanks.get(u, 0.0))
 		var dir: Vector3 = (target.global_position - u.global_position).normalized()
@@ -2919,7 +2694,7 @@ func _tick_enemy(u: Unit, delta: float) -> void:
 		var dest := u.global_position + dir * 3.0
 		dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 		dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-		_move_with_path(u, dest)
+		_paths.move_with_path(u, dest)
 
 ## Final assault: leave cover, shoot whatever is in range, otherwise march on the HQ.
 func _tick_enemy_final_assault(u: Unit, delta: float) -> void:
@@ -2931,12 +2706,12 @@ func _tick_enemy_final_assault(u: Unit, delta: float) -> void:
 		_fire(u, t)
 		return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 		return
 	var hq := Vector3(HQ_X, 0.0, HQ_Z)
 	if u.global_position.distance_to(hq) > 2.5:
 		var jitter := Vector3(_rng.randf_range(-1.5, 1.5), 0.0, _rng.randf_range(-1.5, 1.5))
-		_move_with_path(u, hq + jitter)
+		_paths.move_with_path(u, hq + jitter)
 
 func _pick_enemy_target(u: Unit) -> Unit:
 	var opp_team := "player" if u.team == "enemy" else "enemy"
@@ -2959,7 +2734,7 @@ func _tick_enemy_sniper(u: Unit, target: Unit, dist: float, delta: float) -> voi
 	if dist <= u.attack_range and u.fire_timer <= 0.0 and can_see:
 		_fire(u, target); return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta); return
+		_paths.step_path(u, delta); return
 	# Already at a good standoff position with LOS — hold
 	if can_see and dist >= u.attack_range * 0.5 and dist <= u.attack_range:
 		return
@@ -2967,14 +2742,14 @@ func _tick_enemy_sniper(u: Unit, target: Unit, dist: float, delta: float) -> voi
 	var dest := target.global_position - dir * (u.attack_range * 0.75)
 	dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 	dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-	_move_with_path(u, dest)
+	_paths.move_with_path(u, dest)
 
 func _tick_enemy_grenadier(u: Unit, target: Unit, dist: float, delta: float) -> void:
 	var can_see := _has_los(u.global_position, target.global_position)
 	if dist <= u.attack_range and u.fire_timer <= 0.0 and can_see:
 		_fire(u, target); return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta)
+		_paths.step_path(u, delta)
 	if u.state != Unit.State.MOVING:
 		if dist < u.attack_range * 0.55:
 			# Too close — back up to ideal range
@@ -2982,7 +2757,7 @@ func _tick_enemy_grenadier(u: Unit, target: Unit, dist: float, delta: float) -> 
 			var dest := u.global_position + dir * 2.5
 			dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 			dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-			_move_with_path(u, dest)
+			_paths.move_with_path(u, dest)
 		elif dist > u.attack_range * 0.9 or not can_see:
 			var flank_angle: float = float(_unit_flanks.get(u, 0.0))
 			var dir := (target.global_position - u.global_position).normalized()
@@ -2990,14 +2765,14 @@ func _tick_enemy_grenadier(u: Unit, target: Unit, dist: float, delta: float) -> 
 			var dest := u.global_position + dir * 3.0
 			dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 			dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-			_move_with_path(u, dest)
+			_paths.move_with_path(u, dest)
 
 func _tick_enemy_mg(u: Unit, target: Unit, dist: float, delta: float) -> void:
 	var can_see := _has_los(u.global_position, target.global_position)
 	if dist <= u.attack_range and u.fire_timer <= 0.0 and can_see:
 		_fire(u, target); return
 	if u.state == Unit.State.MOVING:
-		_step_path(u, delta); return
+		_paths.step_path(u, delta); return
 	if dist > u.attack_range * 0.7 or not can_see:
 		# MGs prefer to set up at capture points — tick their CP timer and route there
 		if _enemy_cp_timer.has(u):
@@ -3011,11 +2786,11 @@ func _tick_enemy_mg(u: Unit, target: Unit, dist: float, delta: float) -> void:
 		var cp_dest: Vector3 = _enemy_cp_target.get(u, Vector3.ZERO)
 		if cp_dest != Vector3.ZERO and float(_enemy_cp_timer.get(u, 0.0)) > 0.0:
 			if u.global_position.distance_to(cp_dest) > 1.5:
-				_move_with_path(u, cp_dest)
+				_paths.move_with_path(u, cp_dest)
 			return
 		var covered := _find_covered_advance_pos(u, target.global_position)
 		if covered != Vector3.ZERO:
-			_move_with_path(u, covered)
+			_paths.move_with_path(u, covered)
 		else:
 			var flank_angle: float = float(_unit_flanks.get(u, 0.0))
 			var dir := (target.global_position - u.global_position).normalized()
@@ -3023,7 +2798,7 @@ func _tick_enemy_mg(u: Unit, target: Unit, dist: float, delta: float) -> void:
 			var dest := u.global_position + dir * 3.0
 			dest.x = clampf(dest.x, -HALF+1.0, HALF-1.0)
 			dest.z = clampf(dest.z, -HALF+1.0, HALF-1.0)
-			_move_with_path(u, dest)
+			_paths.move_with_path(u, dest)
 
 func _find_covered_advance_pos(u: Unit, target_pos: Vector3) -> Vector3:
 	var sr := clampi(int((u.global_position.z + HALF) / TCELL), 0, TG-1)
@@ -3080,7 +2855,7 @@ func _tick_player_idle(u: Unit, delta: float) -> void:
 		new_pos.z = clampf(new_pos.z, -HALF + 0.5, HALF - 0.5)
 		var pnr := clampi(int((new_pos.z + HALF) / TCELL), 0, TG-1)
 		var pnc := clampi(int((new_pos.x + HALF) / TCELL), 0, TG-1)
-		if _is_passable(pnr, pnc):
+		if _paths.is_passable(pnr, pnc):
 			u.position = new_pos
 
 	if threat == null: return
@@ -3094,14 +2869,14 @@ func _tick_player_idle(u: Unit, delta: float) -> void:
 				var dest := u.global_position + dir2 * 2.5
 				dest.x = clampf(dest.x, -HALF + 0.5, HALF - 0.5)
 				dest.z = clampf(dest.z, -HALF + 0.5, HALF - 0.5)
-				_move_with_path(u, dest)
+				_paths.move_with_path(u, dest)
 		"sniper":
 			if threat_dist < 6.0:
 				var dir2 := (u.global_position - threat.global_position).normalized()
 				var dest := u.global_position + dir2 * 4.0
 				dest.x = clampf(dest.x, -HALF + 0.5, HALF - 0.5)
 				dest.z = clampf(dest.z, -HALF + 0.5, HALF - 0.5)
-				_move_with_path(u, dest)
+				_paths.move_with_path(u, dest)
 
 func _has_los(from_pos: Vector3, to_pos: Vector3) -> bool:
 	# Bresenham tile trace — returns false if any intermediate cell is TILE_BUILDING
@@ -3228,139 +3003,6 @@ func _world_pip(px: float, pz: float, poly: Array) -> bool:
 		j = i
 	return inside
 
-func _is_passable(r: int, c: int) -> bool:
-	if r < 0 or r >= TG or c < 0 or c >= TG: return false
-	return tmap[r][c] != TILE_BUILDING and tmap[r][c] != TILE_WATER
-
-func _nearest_passable(r: int, c: int) -> Vector2i:
-	if _is_passable(r, c): return Vector2i(r, c)
-	for rad in range(1, 6):
-		for dr in range(-rad, rad+1):
-			for dc in range(-rad, rad+1):
-				if absi(dr) != rad and absi(dc) != rad: continue
-				var nr: int = r+dr; var nc: int = c+dc
-				if _is_passable(nr, nc): return Vector2i(nr, nc)
-	return Vector2i(clampi(r,0,TG-1), clampi(c,0,TG-1))
-
-func _heur(r1: int, c1: int, r2: int, c2: int) -> float:
-	return absf(float(r1-r2)) + absf(float(c1-c2))
-
-func _find_path(from_world: Vector3, to_world: Vector3) -> Array:
-	var fpr := _nearest_passable(clampi(int((from_world.z + HALF) / TCELL), 0, TG-1),
-								 clampi(int((from_world.x + HALF) / TCELL), 0, TG-1))
-	var fr: int = fpr.x; var fc: int = fpr.y
-	var tp := _nearest_passable(int((to_world.z + HALF) / TCELL), int((to_world.x + HALF) / TCELL))
-	var tr: int = tp.x; var tc: int = tp.y
-	if fr == tr and fc == tc: return [to_world]
-	# Cache by tile-pair key — tilemap is static after generation, so paths never stale
-	var cache_key := Vector2i(fr * TG + fc, tr * TG + tc)
-	if _path_cache.has(cache_key):
-		return (_path_cache[cache_key] as Array).duplicate()
-	var sk: int = fr*TG+fc; var goal_key: int = tr*TG+tc
-	var open_set: Array = [[_heur(fr,fc,tr,tc), 0.0, fr, fc]]
-	var g_cost:  Dictionary = {sk: 0.0}
-	var par_map: Dictionary = {}
-	var closed:  Dictionary = {}
-	var found: bool = false
-	while not open_set.is_empty():
-		var bi: int = 0
-		for i in range(1, open_set.size()):
-			if open_set[i][0] < open_set[bi][0]: bi = i
-		var node = open_set[bi]; open_set.remove_at(bi)
-		var nr: int = int(node[2]); var nc: int = int(node[3])
-		var key: int = nr*TG+nc
-		if closed.has(key): continue
-		closed[key] = true
-		if key == goal_key: found = true; break
-		for off in [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]:
-			var nnr: int = nr+int(off[0]); var nnc: int = nc+int(off[1])
-			if not _is_passable(nnr, nnc): continue
-			var nk: int = nnr*TG+nnc
-			if closed.has(nk): continue
-			var diagonal: bool = int(off[0]) != 0 and int(off[1]) != 0
-			var step: float = 1.414 if diagonal else 1.0
-			if diagonal:
-				var cn1: bool = _is_passable(nr + int(off[0]), nc)
-				var cn2: bool = _is_passable(nr, nc + int(off[1]))
-				if not cn1 or not cn2:
-					step *= 3.0  # heavily penalise corner-cutting past a building
-			match tmap[nnr][nnc]:
-				TILE_ROAD: step *= 0.5   # strongly prefer roads
-				TILE_TREE: step *= 1.4   # slow through vegetation
-			var ng: float = float(g_cost.get(key, 0.0)) + step
-			if not g_cost.has(nk) or ng < float(g_cost.get(nk, INF)):
-				g_cost[nk] = ng; par_map[nk] = key
-				open_set.append([ng + _heur(nnr,nnc,tr,tc), ng, nnr, nnc])
-	if not found:
-		# Return the closest reachable tile found so far instead of a blocked position
-		var best_key: int = -1; var best_dist: float = INF
-		for k in closed:
-			var kr: int = int(k) / TG; var kc: int = int(k) % TG
-			var d := _heur(kr, kc, tr, tc)
-			if d < best_dist: best_dist = d; best_key = int(k)
-		if best_key >= 0:
-			return [Vector3(_tx(best_key % TG), 0.0, _tz(best_key / TG))]
-		return [to_world]
-	var path_keys: Array = []
-	var cur: int = goal_key
-	while cur != sk and par_map.has(cur):
-		path_keys.push_front(cur); cur = int(par_map[cur])
-	var waypoints: Array = []
-	for pk in path_keys:
-		var pki: int = int(pk)
-		waypoints.append(Vector3(_tx(pki % TG), 0.0, _tz(pki / TG)))
-	# Final waypoint: use exact click pos only if that tile is passable, otherwise use snapped goal
-	var fw_r := clampi(int((to_world.z + HALF) / TCELL), 0, TG-1)
-	var fw_c := clampi(int((to_world.x + HALF) / TCELL), 0, TG-1)
-	if _is_passable(fw_r, fw_c):
-		waypoints.append(Vector3(to_world.x, 0.0, to_world.z))
-	else:
-		waypoints.append(Vector3(_tx(tc), 0.0, _tz(tr)))
-	# Store in cache (duplicate so callers can mutate their own copy)
-	_path_cache[cache_key] = waypoints.duplicate()
-	return waypoints
-
-func _move_with_path(u: Unit, dest: Vector3) -> void:
-	u.attack_move = false
-	u.garrison_pending = Vector2i(-1, -1)
-	_squad_speed.erase(u)
-	_squad_dest.erase(u)
-	var wp := _find_path(u.global_position, dest)
-	u.path = wp; u.path_idx = 0; u.state = Unit.State.MOVING
-
-func _step_path(u: Unit, delta: float) -> void:
-	var spd: float = _squad_speed.get(u, u.speed) if _squad_speed.has(u) else u.speed
-	if u.path.is_empty() or u.path_idx >= u.path.size():
-		# Squad move: walk the short distance from the shared wp to the individual formation slot
-		if _squad_dest.has(u):
-			var slot: Vector3 = _squad_dest[u]; slot.y = 0.0
-			var here2 := u.global_position; here2.y = 0.0
-			if here2.distance_to(slot) > 0.25:
-				var d2 := (slot - here2).normalized()
-				var next2 := here2 + d2 * spd * delta
-				var snr := clampi(int((next2.z + HALF) / TCELL), 0, TG-1)
-				var snc := clampi(int((next2.x + HALF) / TCELL), 0, TG-1)
-				if _is_passable(snr, snc):
-					u.position = Vector3(next2.x, 0.0, next2.z)
-					u.rotation.y = atan2(d2.x, d2.z)
-				else:
-					_squad_speed.erase(u); _squad_dest.erase(u)
-				return
-			_squad_speed.erase(u); _squad_dest.erase(u)
-		u.state = Unit.State.HOLDING; return
-	var wp: Vector3 = u.path[u.path_idx]
-	wp.y = 0.0
-	var here := u.global_position; here.y = 0.0
-	var dist: float = here.distance_to(wp)
-	if dist < 0.22:
-		u.path_idx += 1
-		if u.path_idx >= u.path.size(): u.state = Unit.State.HOLDING
-		return
-	var dir: Vector3 = (wp - here).normalized()
-	u.position += dir * spd * delta
-	u.position.y = 0.0
-	u.rotation.y = atan2(dir.x, dir.z)
-
 func _fire(shooter: Unit, target: Unit) -> void:
 	if not _has_los(shooter.global_position, target.global_position): return
 	shooter.fire_timer = 1.0 / shooter.fire_rate
@@ -3462,11 +3104,7 @@ func _spawn_explosion(pos: Vector3) -> void:
 	# Screen shake scaled by distance to camera
 	var dist := camera_pivot.global_position.distance_to(pos)
 	if dist < 14.0:
-		_apply_shake(maxf(0.05, 0.45 * (1.0 - dist / 14.0)))
-
-func _apply_shake(intensity: float) -> void:
-	_shake_intensity = maxf(_shake_intensity, intensity)
-	_shake_timer = 0.35
+		_cam.apply_shake(maxf(0.05, 0.45 * (1.0 - dist / 14.0)))
 
 func _spawn_dmg_popup(pos: Vector3, dmg: int) -> void:
 	var lbl := Label3D.new()
@@ -3532,169 +3170,11 @@ func _issue_attack_move(wp: Vector3) -> void:
 	var positions := _assign_formation(alive, wp)
 	for i in alive.size():
 		var su := alive[i] as Unit
-		_move_with_path(su, positions[i] as Vector3)
+		_paths.move_with_path(su, positions[i] as Vector3)
 		su.attack_move = true
 	var count := alive.size()
 	var lbl: String = UNIT_DEFS[(alive[0] as Unit).kind].name if count == 1 else "%d units" % count
 	_set_status("ATTACK-MOVING %s" % lbl)
-
-# ── MINIMAP ───────────────────────────────────────────────────
-
-const MM_SIZE   := 180.0
-const MM_MARGIN := 14.0
-
-func _build_minimap() -> void:
-	_mm_layer = CanvasLayer.new(); _mm_layer.layer = 8; add_child(_mm_layer)
-	_mm_panel = Control.new()
-	_mm_panel.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	_mm_panel.offset_left   = -(MM_SIZE + MM_MARGIN)
-	_mm_panel.offset_top    = -(MM_SIZE + MM_MARGIN)
-	_mm_panel.offset_right  = -MM_MARGIN
-	_mm_panel.offset_bottom = -MM_MARGIN
-	_mm_panel.mouse_filter  = Control.MOUSE_FILTER_STOP
-	_mm_panel.gui_input.connect(_on_minimap_click)
-	_mm_layer.add_child(_mm_panel)
-	# Dark border panel
-	var border := Panel.new()
-	border.set_anchors_preset(Control.PRESET_FULL_RECT)
-	border.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var ps := StyleBoxFlat.new()
-	ps.bg_color     = Color(0.04, 0.08, 0.04, 0.85)
-	ps.border_color = Color(0.22, 0.50, 0.22, 0.88)
-	ps.set_border_width_all(2); ps.set_corner_radius_all(3)
-	border.add_theme_stylebox_override("panel", ps)
-	_mm_panel.add_child(border)
-	# Terrain texture
-	var tr := TextureRect.new()
-	tr.texture = _build_minimap_texture()
-	tr.stretch_mode = TextureRect.STRETCH_SCALE
-	tr.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-	tr.set_anchors_preset(Control.PRESET_FULL_RECT)
-	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_mm_panel.add_child(tr)
-	# Camera viewport rect
-	_mm_cam_rect = ColorRect.new()
-	_mm_cam_rect.color = Color(1.0, 1.0, 1.0, 0.18)
-	_mm_cam_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_mm_panel.add_child(_mm_cam_rect)
-	# CP dots (dynamic — colored by owner, updated each frame)
-	_mm_cp_dots.clear()
-	for cp in capture_points:
-		var dot := ColorRect.new()
-		dot.size = Vector2(8.0, 8.0)
-		dot.color = Color(0.95, 0.85, 0.10)
-		dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		var mp := _mm_w2s(Vector3(float(cp.x), 0.0, float(cp.z)))
-		dot.position = mp - dot.size * 0.5
-		_mm_panel.add_child(dot)
-		_mm_cp_dots.append(dot)
-
-func _build_minimap_texture() -> ImageTexture:
-	var img := Image.create(TG, TG, false, Image.FORMAT_RGB8)
-	for r in TG:
-		for c in TG:
-			var col: Color
-			match tmap[r][c]:
-				TILE_ROAD:     col = Color(0.24, 0.24, 0.24)
-				TILE_BUILDING: col = Color(0.48, 0.44, 0.38)
-				TILE_TREE:     col = Color(0.10, 0.26, 0.07)
-				TILE_WATER:    col = Color(0.08, 0.20, 0.40)
-				TILE_PARK:     col = Color(0.14, 0.32, 0.10)
-				_:             col = Color(0.12, 0.16, 0.09)
-			img.set_pixel(c, r, col)
-	# Mark HQ zones
-	for dr in range(-1, 2):
-		for dc in range(-1, 2):
-			img.set_pixel(clampi(18+dc,0,TG-1), clampi(18+dr,0,TG-1), Color(0.28, 1.0, 0.43))
-			img.set_pixel(clampi(2+dc,0,TG-1),  clampi(2+dr,0,TG-1),  Color(1.0, 0.22, 0.15))
-	# Mark capture points
-	for cp_v in CP_DEFS:
-		var cc: int = clampi(int((float(cp_v.x) + HALF) / TCELL), 0, TG-1)
-		var cr: int = clampi(int((float(cp_v.y) + HALF) / TCELL), 0, TG-1)
-		img.set_pixel(cc, cr, Color(0.95, 0.85, 0.10))
-	return ImageTexture.create_from_image(img)
-
-func _update_minimap() -> void:
-	if _mm_panel == null: return
-	for u in _mm_dots:
-		var unit := u as Unit
-		var dot  := _mm_dots[u] as ColorRect
-		if unit == null or dot == null: continue
-		var mp := _mm_w2s(unit.global_position)
-		dot.position = mp - dot.size * 0.5
-	if _mm_cam_rect:
-		var ctr   := _mm_w2s(Vector3(cam_target.x, 0.0, cam_target.z))
-		var ppw   := MM_SIZE / (HALF * 2.0)
-		var vw    := cam_zoom * ppw * 1.25
-		var vh    := vw * 0.58
-		_mm_cam_rect.size     = Vector2(vw, vh)
-		_mm_cam_rect.position = ctr - _mm_cam_rect.size * 0.5
-	# Update CP dot colors to reflect current ownership
-	for i in _mm_cp_dots.size():
-		if i >= capture_points.size(): break
-		var dot := _mm_cp_dots[i] as ColorRect
-		if dot == null: continue
-		var cp_owner: String = str(capture_points[i].owner)
-		match cp_owner:
-			"player": dot.color = Color(0.28, 1.0, 0.43)
-			"enemy":  dot.color = Color(1.0, 0.22, 0.15)
-			_:        dot.color = Color(0.95, 0.85, 0.10)
-
-func _add_mm_dot(u: Unit) -> void:
-	if _mm_panel == null: return
-	var dot := ColorRect.new()
-	dot.size         = Vector2(5.0, 5.0)
-	dot.color        = Color(0.28, 1.0, 0.43, 0.95) if u.team == "player" else Color(1.0, 0.22, 0.15, 0.95)
-	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_mm_panel.add_child(dot)
-	_mm_dots[u] = dot
-
-func _on_minimap_click(event: InputEvent) -> void:
-	if event is InputEventMouseButton:
-		var e := event as InputEventMouseButton
-		if e.button_index == MOUSE_BUTTON_LEFT and e.pressed:
-			var world := _mm_s2w(e.position)
-			cam_target.x = world.x; cam_target.z = world.z
-	elif event is InputEventScreenTouch:
-		var e := event as InputEventScreenTouch
-		if e.pressed:
-			var world := _mm_s2w(e.position)
-			cam_target.x = world.x; cam_target.z = world.z
-
-func _mm_w2s(world: Vector3) -> Vector2:
-	return Vector2((world.x + HALF) / (HALF*2.0), (world.z + HALF) / (HALF*2.0)) * MM_SIZE
-
-func _mm_s2w(mm: Vector2) -> Vector3:
-	return Vector3(mm.x / MM_SIZE * HALF*2.0 - HALF, 0.0, mm.y / MM_SIZE * HALF*2.0 - HALF)
-
-func _init_fog() -> void:
-	fog = []
-	for _r in TG:
-		var row: Array = []; for _c in TG: row.append(0)
-		fog.append(row)
-	# Pre-reveal the player HQ area so they can see their start zone
-	var hq_col := clampi(int((HQ_X + HALF) / TCELL), 0, TG - 1)
-	var hq_row := clampi(int((HQ_Z + HALF) / TCELL), 0, TG - 1)
-	for dr in range(-4, 5):
-		for dc in range(-4, 5):
-			if dr*dr + dc*dc <= 20:
-				var r := hq_row + dr; var c := hq_col + dc
-				if r >= 0 and r < TG and c >= 0 and c < TG:
-					fog[r][c] = 1
-	# Build fog overlay mesh
-	var pm := PlaneMesh.new()
-	pm.size = Vector2(HALF * 2.0 + 2.0, HALF * 2.0 + 2.0)
-	_fog_mesh = MeshInstance3D.new()
-	_fog_mesh.mesh = pm
-	_fog_mesh.position = Vector3(0.0, 0.5, 0.0)
-	_fog_img = Image.create(TG, TG, false, Image.FORMAT_RGBA8)
-	_fog_tex = ImageTexture.create_from_image(_fog_img)
-	var mat := ShaderMaterial.new()
-	mat.shader = _SHADER_FOG
-	mat.render_priority = 120   # under the wave-warning markers (127), over everything else
-	mat.set_shader_parameter("fog_texture", _fog_tex)
-	_fog_mesh.set_surface_override_material(0, mat)
-	add_child(_fog_mesh)
 
 func _init_effect_mats() -> void:
 	# ── Muzzle flash — shared material + mesh, new MeshInstance per shot ─────
@@ -3798,52 +3278,6 @@ func _init_effect_mats() -> void:
 				img.set_pixel(px, py, Color(0.05, 0.03, 0.01, a))
 	_decal_tex = ImageTexture.create_from_image(img)
 
-func _update_fog() -> void:
-	var changed := false
-	# Decay visible → seen
-	for r in TG:
-		for c in TG:
-			if fog[r][c] == 2:
-				fog[r][c] = 1
-				changed = true
-	# Reveal tiles in range of each living player unit
-	for u in units:
-		var unit := u as Unit
-		if unit == null or unit.hp <= 0 or unit.team != "player": continue
-		var vision: int = VISION_R_SNIP if unit.kind == "sniper" else VISION_R
-		var uc := clampi(int((unit.global_position.x + HALF) / TCELL), 0, TG - 1)
-		var ur := clampi(int((unit.global_position.z + HALF) / TCELL), 0, TG - 1)
-		for dr in range(-vision, vision + 1):
-			for dc in range(-vision, vision + 1):
-				if dr*dr + dc*dc > vision*vision: continue
-				var r := ur + dr; var c := uc + dc
-				if r >= 0 and r < TG and c >= 0 and c < TG:
-					if fog[r][c] != 2:
-						fog[r][c] = 2
-						changed = true
-	# Only upload to GPU when the fog state actually changed this frame
-	if not changed: return
-	for r in TG:
-		for c in TG:
-			var a: float
-			match fog[r][c]:
-				0: a = 0.93
-				1: a = 0.55
-				_: a = 0.0
-			_fog_img.set_pixel(c, r, Color(0.0, 0.01, 0.04, a))
-	_fog_tex.update(_fog_img)
-	# Show/hide enemy units and their minimap dots
-	for u in units:
-		var unit := u as Unit
-		if unit == null or unit.team != "enemy": continue
-		var ec := clampi(int((unit.global_position.x + HALF) / TCELL), 0, TG - 1)
-		var er := clampi(int((unit.global_position.z + HALF) / TCELL), 0, TG - 1)
-		var in_sight: bool = fog[er][ec] == 2
-		unit.visible = in_sight
-		if _mm_dots.has(unit):
-			var dot := _mm_dots[unit] as ColorRect
-			if dot: dot.visible = in_sight
-
 func _nearest_enemy(u: Unit, max_r: float) -> Unit:
 	var best: Unit = null
 	var best_d: float = max_r
@@ -3883,36 +3317,6 @@ func _spawn_muzzle(from: Vector3, to: Vector3) -> void:
 	get_tree().create_timer(0.05).timeout.connect(func()->void: if is_instance_valid(tracer): tracer.queue_free())
 
 # ── CAMERA ────────────────────────────────────────────────────
-
-func _update_camera(delta: float) -> void:
-	# Q/E rotate camera yaw
-	if Input.is_key_pressed(KEY_Q): cam_yaw += delta * 1.6
-	if Input.is_key_pressed(KEY_E): cam_yaw -= delta * 1.6
-
-	# WASD / arrow key pan — corrected for camera yaw so W always moves "up screen"
-	var kb := Vector2.ZERO
-	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):    kb.y -= 1.0
-	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN):  kb.y += 1.0
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):  kb.x -= 1.0
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): kb.x += 1.0
-	if kb.length() > 0.0:
-		var spd: float = 18.0 * delta
-		var kbn := kb.normalized()
-		var cy := cos(cam_yaw); var sy := sin(cam_yaw)
-		cam_target.x = clampf(cam_target.x + (kbn.x * cy + kbn.y * sy) * spd, -HALF, HALF)
-		cam_target.z = clampf(cam_target.z + (-kbn.x * sy + kbn.y * cy) * spd, -HALF, HALF)
-	var cam_dest := Vector3(cam_target.x, 0.0, cam_target.z)
-	if _shake_timer > 0.0:
-		_shake_timer -= delta
-		var t := _shake_timer / 0.35
-		cam_dest += Vector3(_rng.randf_range(-1.0,1.0), 0.0, _rng.randf_range(-1.0,1.0)) * _shake_intensity * t
-	else:
-		_shake_intensity = 0.0
-	camera_pivot.position = camera_pivot.position.lerp(cam_dest, delta*5.0)
-	camera_pivot.rotation.y = cam_yaw
-	camera.position.y = lerpf(camera.position.y, cam_zoom,       delta*4.0)
-	camera.position.z = lerpf(camera.position.z, cam_zoom*0.78,  delta*4.0)
-	camera.look_at(camera_pivot.global_position, Vector3.UP)
 
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey:
@@ -3980,11 +3384,11 @@ func _input(event: InputEvent) -> void:
 				# against where the view really is; otherwise the pan overshoots.
 				var here := _ground_hit_raw(e.position)
 				if _pan_anchor != Vector3.INF and here != Vector3.INF:
-					var nx := clampf(cam_target.x + (_pan_anchor.x - here.x), -HALF, HALF)
-					var nz := clampf(cam_target.z + (_pan_anchor.z - here.z), -HALF, HALF)
-					camera_pivot.position.x += nx - cam_target.x
-					camera_pivot.position.z += nz - cam_target.z
-					cam_target.x = nx; cam_target.z = nz
+					var nx := clampf(_cam.target.x + (_pan_anchor.x - here.x), -HALF, HALF)
+					var nz := clampf(_cam.target.z + (_pan_anchor.z - here.z), -HALF, HALF)
+					camera_pivot.position.x += nx - _cam.target.x
+					camera_pivot.position.z += nz - _cam.target.z
+					_cam.target.x = nx; _cam.target.z = nz
 		else:
 			# Two fingers — pinch (zoom) + twist (rotate) + midpoint (pan)
 			var keys    := _touches.keys()
@@ -4000,7 +3404,7 @@ func _input(event: InputEvent) -> void:
 			var ang_prv  := atan2(b_prv.y - a_prv.y, b_prv.x - a_prv.x)
 			# Pinch → zoom (guard both distances to avoid near-zero division)
 			if dist_prv > 5.0 and dist_cur > 5.0:
-				cam_zoom = clampf(cam_zoom * (dist_prv / dist_cur), 10.0, 55.0)
+				_cam.zoom = clampf(_cam.zoom * (dist_prv / dist_cur), 10.0, 55.0)
 			# Twist → rotate, only after a deliberate twist (pinching used to spin the map)
 			var dang := ang_cur - ang_prv
 			while dang >  PI: dang -= TAU
@@ -4009,15 +3413,15 @@ func _input(event: InputEvent) -> void:
 				_twist_accum += dang
 				if absf(_twist_accum) > TWIST_DEADZONE: _twisting = true
 			else:
-				cam_yaw -= dang
+				_cam.yaw -= dang
 			# Midpoint drag → pan
 			var dm := mid_cur - mid_prv
-			var cy := cos(cam_yaw); var sy := sin(cam_yaw)
+			var cy := cos(_cam.yaw); var sy := sin(_cam.yaw)
 			var rx := dm.x * 0.045; var ry := dm.y * 0.045
-			cam_target.x -= rx * cy + ry * sy
-			cam_target.z -= -rx * sy + ry * cy
-			cam_target.x = clampf(cam_target.x, -HALF, HALF)
-			cam_target.z = clampf(cam_target.z, -HALF, HALF)
+			_cam.target.x -= rx * cy + ry * sy
+			_cam.target.z -= -rx * sy + ry * cy
+			_cam.target.x = clampf(_cam.target.x, -HALF, HALF)
+			_cam.target.z = clampf(_cam.target.z, -HALF, HALF)
 			_drag_moved = true
 	elif event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
 		# Android/iOS also emit a fake mouse event for every touch. The touch path above
@@ -4027,9 +3431,9 @@ func _input(event: InputEvent) -> void:
 	elif event is InputEventMouseButton:
 		var e := event as InputEventMouseButton
 		if e.button_index == MOUSE_BUTTON_WHEEL_UP:
-			cam_zoom = clampf(cam_zoom-2.5, 10.0, 55.0)
+			_cam.zoom = clampf(_cam.zoom-2.5, 10.0, 55.0)
 		elif e.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			cam_zoom = clampf(cam_zoom+2.5, 10.0, 55.0)
+			_cam.zoom = clampf(_cam.zoom+2.5, 10.0, 55.0)
 		elif e.button_index == MOUSE_BUTTON_LEFT:
 			if e.pressed:
 				_drag_sx=e.position.x; _drag_sy=e.position.y
@@ -4051,15 +3455,15 @@ func _input(event: InputEvent) -> void:
 	elif event is InputEventMouseMotion:
 		var e := event as InputEventMouseMotion
 		if _drag_on and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
-			var cy := cos(cam_yaw); var sy := sin(cam_yaw)
+			var cy := cos(_cam.yaw); var sy := sin(_cam.yaw)
 			var rx := e.relative.x * 0.06; var ry := e.relative.y * 0.06
-			cam_target.x -= rx * cy + ry * sy
-			cam_target.z -= -rx * sy + ry * cy
-			cam_target.x=clampf(cam_target.x,-HALF,HALF)
-			cam_target.z=clampf(cam_target.z,-HALF,HALF)
+			_cam.target.x -= rx * cy + ry * sy
+			_cam.target.z -= -rx * sy + ry * cy
+			_cam.target.x=clampf(_cam.target.x,-HALF,HALF)
+			_cam.target.z=clampf(_cam.target.z,-HALF,HALF)
 			if e.relative.length()>3.0: _rdrag_moved=true
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
-			cam_yaw -= e.relative.x * 0.008
+			_cam.yaw -= e.relative.x * 0.008
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 			if not _lmarquee:
 				if absf(e.position.x-_drag_sx)>8.0 or absf(e.position.y-_drag_sy)>8.0:
@@ -4227,7 +3631,7 @@ func _recall_group(g: int) -> void:
 	var c := Vector3.ZERO
 	for m in alive: c += (m as Unit).global_position
 	c /= float(alive.size())
-	cam_target = Vector3(c.x, 0.0, c.z)
+	_cam.target = Vector3(c.x, 0.0, c.z)
 	Sounds.play("click", -12.0)
 	_set_status("GROUP %d — %d UNIT(S)" % [g, alive.size()])
 
@@ -4290,7 +3694,7 @@ func _cmd_cancel() -> void:
 func _snap_passable(pos: Vector3) -> Vector3:
 	var r := clampi(int((pos.z + HALF) / TCELL), 0, TG - 1)
 	var c := clampi(int((pos.x + HALF) / TCELL), 0, TG - 1)
-	var rc := _nearest_passable(r, c)
+	var rc := _paths.nearest_passable(r, c)
 	return Vector3(_tx(rc.y), 0.0, _tz(rc.x))
 
 func _assign_formation(alive: Array, wp: Vector3) -> Array:
@@ -4334,7 +3738,7 @@ func _issue_move_group(wp: Vector3) -> void:
 		if su != null and su.hp > 0: alive.append(su)
 	if alive.is_empty(): return
 	if alive.size() == 1:
-		_move_with_path(alive[0] as Unit, wp)
+		_paths.move_with_path(alive[0] as Unit, wp)
 	else:
 		# Squad move: all units travel to the same point at the slowest unit's speed,
 		# then each walks to its individual formation slot on arrival.
@@ -4348,7 +3752,7 @@ func _issue_move_group(wp: Vector3) -> void:
 		var slots := _assign_formation(alive, wp)
 		for i in alive.size():
 			var su := alive[i] as Unit
-			_move_with_path(su, wp)       # clears old squad state, starts path to shared wp
+			_paths.move_with_path(su, wp)       # clears old squad state, starts path to shared wp
 			_squad_speed[su] = squad_spd  # override speed after path is set
 			_squad_dest[su]  = slots[i]   # formation slot to occupy on arrival
 	var count := alive.size()
@@ -4575,14 +3979,14 @@ func _show_endgame(victory: bool) -> void:
 		title.text     = "NEIGHBORHOOD DEFENDED!"
 		title.modulate = Color(0.3, 1.0, 0.43)
 		sub.text       = ("Waves repelled: %d / %d\nEnemy KIA: %d   Defenders lost: %d\nCPs held: %d / %d   Supplies: %d   Time: %d:%02d"
-			% [_effective_wave_count(), _effective_wave_count(), kill_count, _units_lost,
+			% [_waves.effective_wave_count(), _waves.effective_wave_count(), kill_count, _units_lost,
 			   cp_held, capture_points.size(), supplies, elapsed_min, elapsed_s])
 	else:
 		title.text     = "THE NEIGHBORHOOD HAS FALLEN"
 		title.modulate = Color(1.0, 0.3, 0.2)
 		var reason: String = "HQ destroyed." if hq_hp <= 0 else "Last defender fell."
 		sub.text       = ("%s\nWave %d / %d reached   Enemy KIA: %d   Defenders lost: %d\nCPs held: %d / %d   Supplies: %d   Time: %d:%02d"
-			% [reason, wave_num, _effective_wave_count(), kill_count, _units_lost,
+			% [reason, wave_num, _waves.effective_wave_count(), kill_count, _units_lost,
 			   cp_held, capture_points.size(), supplies, elapsed_min, elapsed_s])
 	var best_txt := "   NEW BEST!" if _last_score >= _best_score and _last_score > 0 else "   (BEST %d)" % _best_score
 	sub.text += "\nSCORE: %d%s" % [_last_score, best_txt]
@@ -4950,9 +4354,9 @@ func _update_hud() -> void:
 	if _endless_mode:
 		wave_label.text = "WAVE %d  |  %ds%s" % [wave_num, t_left, foe_txt]
 	else:
-		wave_label.text = "WAVE %d/%d  |  %ds%s" % [wave_num, _effective_wave_count(), t_left, foe_txt]
-	_update_incoming_markers()
-	if not _endless_mode and wave_num >= _effective_wave_count():
+		wave_label.text = "WAVE %d/%d  |  %ds%s" % [wave_num, _waves.effective_wave_count(), t_left, foe_txt]
+	_waves.update_incoming_markers()
+	if not _endless_mode and wave_num >= _waves.effective_wave_count():
 		wave_label.modulate = Color(1.0, 1.0, 1.0)
 	elif t_left < 8:
 		wave_label.modulate = Color(1.0, 0.28, 0.18)
@@ -5397,7 +4801,7 @@ func _cmd_retreat() -> void:
 	var positions := _assign_formation(alive, hq_pos)
 	for i in alive.size():
 		var su := alive[i] as Unit
-		_move_with_path(su, positions[i] as Vector3)
+		_paths.move_with_path(su, positions[i] as Vector3)
 	_set_status("RETREATING TO HQ — %d UNIT(S)" % alive.size())
 
 func _cmd_mortar() -> void:
@@ -5419,7 +4823,7 @@ func _fire_mortar(pos: Vector3) -> void:
 	delay.tween_interval(0.85)
 	delay.tween_callback(func()->void:
 		_spawn_explosion(pos)
-		_apply_shake(0.35)
+		_cam.apply_shake(0.35)
 		var blast_dmg := 45 + randi() % 30
 		for ou in units:
 			var e := ou as Unit

@@ -64,9 +64,17 @@ world-at-war-godot/
 │   ├── main.gd                # Scene transitions and shared game state
 │   ├── globe.gd               # Location selection, Mapbox integration
 │   ├── generation.gd          # Map generation (satellite + OSM fetching)
-│   ├── game.gd                # Game loop, unit management, wave spawning
+│   ├── game.gd                # Game loop: world build, units/AI, combat, input, HUD
+│   ├── game/                  # Subsystems split out of game.gd (child nodes, hold a `game` ref)
+│   │   ├── fog_minimap.gd     #   fog of war + minimap
+│   │   ├── camera_controller.gd # camera target/zoom/yaw, keyboard pan, shake
+│   │   ├── wave_director.gd   #   wave timing/spawning, endless waves, incoming markers, final assault
+│   │   └── pathfinder.gd      #   A* grid pathing + path following (RefCounted)
 │   ├── unit.gd                # Individual unit AI, stats, and behavior
-│   ├── unit_defs.gd           # Unit type definitions and wave templates
+│   ├── unit_defs.gd           # SINGLE source of unit stats, wave templates, CP positions
+│   ├── campaign_mgr.gd        # Campaign state + save (autoload "Campaign")
+│   ├── campaign_data.gd       # Missions, dialogue, city adjacency
+│   ├── dev_uitest.gd          # Dev-only checks: `godot --path . -- --uitest`
 │   ├── audio_mgr.gd           # Procedural audio synthesis (autoload singleton)
 │   ├── secrets.gd             # [GITIGNORED] API keys and credentials
 │   └── secrets.gd.example     # Template for secrets.gd
@@ -99,6 +107,7 @@ world-at-war-godot/
 - **Victory:** Survive 5 waves and defeat all enemies
 - **Modes:** Quick Play (globe → generate), Endless (toggle on globe; scaling waves), Campaign (`campaign_*.gd`: world map, briefings, debrief, stars)
 - **Debug:** In debug builds, F9 spawns an enemy soldier at the HQ
+- **Dev tests (debug builds):** `godot --path . -- --autotest [--slow]` runs a self-playing battle and prints `AUTOTEST:` lines; `-- --uitest` checks campaign save/load, city links, the retry button and saves UI screenshots to user://. Run both after any refactor. Battle outcomes are bimodal run to run (clean win or collapse), so judge balance over several runs.
 
 ### Unit Types & Roles
 ```
