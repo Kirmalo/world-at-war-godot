@@ -30,7 +30,14 @@ func apply_shake(intensity: float) -> void:
 	_shake_intensity = maxf(_shake_intensity, intensity)
 	_shake_timer = 0.35
 
-func update(delta: float) -> void:
+var _last_us: int = 0
+
+func update(_scaled_delta: float) -> void:
+	# Real (unscaled) frame time, so panning, zoom easing and shake feel the same in
+	# slow-motion / tactical pause (Engine.time_scale < 1) as at normal speed.
+	var now := Time.get_ticks_usec()
+	var delta := clampf(float(now - _last_us) / 1000000.0, 0.0, 0.1) if _last_us > 0 else 0.016
+	_last_us = now
 	# Q/E rotate camera yaw
 	if Input.is_key_pressed(KEY_Q): yaw += delta * 1.6
 	if Input.is_key_pressed(KEY_E): yaw -= delta * 1.6

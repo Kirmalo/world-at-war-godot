@@ -69,7 +69,8 @@ world-at-war-godot/
 │   │   ├── fog_minimap.gd     #   fog of war + minimap
 │   │   ├── camera_controller.gd # camera target/zoom/yaw, keyboard pan, shake
 │   │   ├── wave_director.gd   #   wave timing/spawning, endless waves, incoming markers, final assault
-│   │   └── pathfinder.gd      #   A* grid pathing + path following (RefCounted)
+│   │   ├── pathfinder.gd      #   A* grid pathing + path following (RefCounted)
+│   │   └── touch_command.gd   #   touch aids: dp picking + overlap fan, squad bar, CANCEL, tactical pause, slow-mo
 │   ├── unit.gd                # Individual unit AI, stats, and behavior
 │   ├── unit_defs.gd           # SINGLE source of unit stats, wave templates, CP positions
 │   ├── campaign_mgr.gd        # Campaign state + save (autoload "Campaign")
@@ -108,7 +109,15 @@ world-at-war-godot/
 - **Victory:** Survive 5 waves and defeat all enemies
 - **Modes:** Quick Play (globe → generate), Endless (toggle on globe; scaling waves), Campaign (`campaign_*.gd`: world map, briefings, debrief, stars)
 - **Debug:** In debug builds, F9 spawns an enemy soldier at the HQ
-- **Dev tests (debug builds):** `godot --path . -- --autotest [--slow]` runs a self-playing battle and prints `AUTOTEST:` lines; `-- --uitest` checks campaign save/load, city links, the retry button and saves UI screenshots to user://. Run both after any refactor. Battle outcomes are bimodal run to run (clean win or collapse), so judge balance over several runs.
+- **Dev tests (debug builds):** `godot --path . -- --autotest [--slow]` runs a self-playing battle and prints `AUTOTEST:` lines; `-- --uitest` checks campaign save/load, city links, the retry button and saves UI screenshots to user://. `-- --touchtest` starts a battle and checks the touch command layer (squad bar, picking/fan, slow-mo, cancel, pause, cover snap), printing `TOUCHTEST:` lines. Run all three after any refactor; use `--headless` for batches so no game windows pile up. Battle outcomes are bimodal run to run (clean win or collapse), so judge balance over several runs.
+
+### Touch Controls (phones; `scripts/game/touch_command.gd`)
+- **Squad bar** (left edge): ALL tile + one tile per unit type. Tap a type = select all of it; tap again = step through those units one by one (camera follows). Long-press = add to the selection.
+- **Tap a friendly** = switch selection to it (tap the lone selected unit again to deselect; Shift+click adds on desktop).
+- **Finger pick** uses a dp radius (`PICK_DP` 40) with team priority (enemies when something is selected). Different unit types/teams under one finger open a small **fan** to choose from.
+- **Ground tap** with units selected = **attack-move** (units halt to fight enemies in range, `Unit.am_halted`), snapped onto cover within `COVER_SNAP_R` 2.5; capture points and buildings still garrison. The MOVE button gives a pure move.
+- **Slow-mo while commanding** (setting, touch only): 0.4× after selecting until an order (6 s timeout), 0.25× while deploying/aiming/fan. **⏸ FREEZE** in the top bar is a tactical pause (time 0, orders still work). Camera uses real frame time so it stays responsive.
+- **✕ CANCEL** (right edge) appears whenever deploy, mortar, grenade or a command mode is armed. Finger touches that start on HUD controls never pan or tap the world.
 
 ### Unit Types & Roles
 ```
