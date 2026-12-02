@@ -3,6 +3,7 @@ extends Node3D
 # Preload forces unit.gd to compile before this script parses its type annotations
 const Unit = preload("res://scripts/unit.gd")
 const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
+const TouchCommand = preload("res://scripts/game/touch_command.gd")
 const CameraController = preload("res://scripts/game/camera_controller.gd")
 const WaveDirector = preload("res://scripts/game/wave_director.gd")
 const PathFinder = preload("res://scripts/game/pathfinder.gd")
@@ -219,6 +220,8 @@ var _fog: FogMinimap = null
 var _cam: CameraController = null
 var _waves: WaveDirector = null
 var _paths: PathFinder = null
+var _touch: TouchCommand = null
+var _touch_on_hud: bool = false   # current single-finger touch began on a HUD control
 
 func _ready() -> void:
 	_rng.seed = hash(str(_main().active_lat) + str(_main().active_lon))
@@ -236,6 +239,10 @@ func _ready() -> void:
 	add_child(_waves)
 	_paths = PathFinder.new()
 	_paths.setup(self)
+	_touch = TouchCommand.new()
+	_touch.name = "TouchCommand"
+	_touch.setup(self)
+	add_child(_touch)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -282,6 +289,11 @@ func _do_ready_async() -> void:
 	_set_status("DEFEND THE NEIGHBORHOOD  |  TAP TO SELECT AND COMMAND")
 	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
 		_start_autotest()
+	elif OS.is_debug_build() and "--touchtest" in OS.get_cmdline_user_args():
+		# Dev: checks the touch command layer in a live battle, prints TOUCHTEST: lines, quits
+		for k in ["militia", "militia", "mg_team", "medic"]:
+			spawn_unit(k, "player", HQ_X - 3.0 + _rng.randf_range(-1.5, 1.5), HQ_Z - 3.0 + _rng.randf_range(-1.5, 1.5))
+		_touch.self_test()
 	elif not FileAccess.file_exists("user://tutorial_done"):
 		_start_tutorial()
 
@@ -1926,6 +1938,7 @@ func _nearest_passable_adjacent(r: int, c: int) -> Vector2i:
 	return Vector2i(-1, -1)
 
 func _order_garrison(tile: Vector2i) -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	var existing := _garrisons.get(tile, []) as Array
 	var slots := GARRISON_MAX - existing.size()
 	var is_bunker := _bunker_tiles.has(tile)
@@ -2233,7 +2246,11 @@ func _tick_unit_anim(u: Unit) -> void:
 	if ap == null: return
 	match u.state:
 		Unit.State.MOVING:
-			_play_unit_anim(ap, ["walk/Walking_A", "walk/Walking_B", "walk/Walking_C"])
+			if u.am_halted:   # attack-move paused to shoot
+				_play_unit_anim(ap, ["combat/Ranged_2H_Aiming", "combat/Ranged_2H_Shooting",
+									 "combat/Ranged_1H_Aiming"])
+			else:
+				_play_unit_anim(ap, ["walk/Walking_A", "walk/Walking_B", "walk/Walking_C"])
 		Unit.State.ATTACKING:
 			if u.attack_move:
 				_play_unit_anim(ap, ["walk/Running_A", "walk/Running_B"])
@@ -2643,6 +2660,12 @@ func _tick_player(u: Unit, delta: float) -> void:
 		_tick_mg_suppressing(u, delta)
 		return
 	if u.state == Unit.State.MOVING:
+		# Attack-move: halt and fight while an enemy is in range, then carry on
+		var am_target: Unit = _nearest_enemy(u, u.attack_range) if u.attack_move else null
+		u.am_halted = am_target != null
+		if u.am_halted:
+			if u.fire_timer <= 0.0: _fire(u, am_target)
+			return
 		_paths.step_path(u, delta)
 		# If unit just arrived and has a pending garrison order, execute it
 		if u.state == Unit.State.HOLDING and u.garrison_pending != Vector2i(-1, -1):
@@ -2654,6 +2677,8 @@ func _tick_player(u: Unit, delta: float) -> void:
 		if u.fire_timer <= 0.0:
 			var enemy := _nearest_enemy(u, u.attack_range)
 			if enemy: _fire(u, enemy)
+	else:
+		u.am_halted = false
 	# Auto-fire when stationary
 	if u.state != Unit.State.MOVING:
 		if u.attack_move: u.attack_move = false
@@ -3228,6 +3253,7 @@ func _spawn_smoke(pos: Vector3) -> void:
 	gp.finished.connect(func()->void: if is_instance_valid(gp): gp.queue_free())
 
 func _issue_attack_move(wp: Vector3) -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	var alive: Array = []
 	for s in sel_units:
 		var su := s as Unit
@@ -3420,12 +3446,17 @@ func _input(event: InputEvent) -> void:
 				_drag_moved = false
 				_drag_sx = e.position.x; _drag_sy = e.position.y
 				_pan_anchor = _ground_hit_raw(e.position)
+				# A finger that lands on a button belongs to the HUD: no pan, no world tap
+				_touch_on_hud = _touch.point_over_hud(e.position)
+				if _touch_on_hud:
+					_drag_moved = true; _pan_anchor = Vector3.INF
 			elif _touches.size() == 2:
 				_twist_accum = 0.0; _twisting = false
 				_drag_moved = true   # a second finger means this is a gesture, never a tap
 		else:
 			if _touches.size() == 1 and not _drag_moved:
 				_handle_tap(e.position)
+			_touch_on_hud = false
 			_touches.erase(e.index)
 			_touches_prev.erase(e.index)
 			_drag_moved = false
@@ -3441,10 +3472,10 @@ func _input(event: InputEvent) -> void:
 		if _touches.size() < 2:
 			# Single finger — pan, but only once it is clearly a drag (finger jitter
 			# on a high-DPI screen used to turn taps into tiny pans and swallow them)
-			if not _drag_moved and Vector2(e.position.x - _drag_sx, e.position.y - _drag_sy).length() > TAP_SLOP_PX:
+			if not _drag_moved and not _touch_on_hud and Vector2(e.position.x - _drag_sx, e.position.y - _drag_sy).length() > TAP_SLOP_PX:
 				_drag_moved = true
 				_pan_anchor = _ground_hit_raw(e.position)
-			if _drag_moved:
+			if _drag_moved and not _touch_on_hud:
 				# Keep the ground point under the finger: moves 1:1 at every zoom level.
 				# The camera is moved instantly (not eased) so the next event measures
 				# against where the view really is; otherwise the pan overshoots.
@@ -3531,7 +3562,7 @@ func _input(event: InputEvent) -> void:
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
 			_cam.yaw -= e.relative.x * 0.008
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
-			if not _lmarquee:
+			if not _lmarquee and not _touch.point_over_hud(Vector2(_drag_sx, _drag_sy)):
 				if absf(e.position.x-_drag_sx)>8.0 or absf(e.position.y-_drag_sy)>8.0:
 					_lmarquee=true; _lmarquee_sx=_drag_sx; _lmarquee_sy=_drag_sy
 					_drag_moved=true
@@ -3564,8 +3595,27 @@ func _handle_tap(screen_pos: Vector2) -> void:
 			_set_status("MORTAR CANCELLED")
 		return
 
-	var tapped := _unit_at_screen(screen_pos) if _is_touch_device else _unit_at(wp)
+	# Any world tap closes an open unit fan (its buttons are HUD, filtered above)
+	if _touch.fan_open():
+		_touch.close_fan(); return
 
+	var tapped: Unit = null
+	if _is_touch_device:
+		var cands := _touch.candidates(screen_pos)
+		# Units of different types (or teams) under one finger: let the player choose.
+		# Not in move/grenade modes, which target the ground.
+		if cur_mode == "none" or cur_mode == "attack":
+			var fan := _touch.fan_choices(cands)
+			if not fan.is_empty():
+				_touch.open_fan(screen_pos, fan, func(u: Unit) -> void: _apply_tap(u, wp))
+				return
+		if not cands.is_empty(): tapped = cands[0].unit as Unit
+	else:
+		tapped = _unit_at(wp)
+	_apply_tap(tapped, wp)
+
+## Acts on a tap once the tapped unit (or none) is known.
+func _apply_tap(tapped: Unit, wp: Vector3) -> void:
 	if not sel_units.is_empty():
 		# Explicit modes set by command buttons
 		match cur_mode:
@@ -3580,24 +3630,38 @@ func _handle_tap(screen_pos: Vector2) -> void:
 					for u in sel_units:
 						var su := u as Unit
 						if su: su.state = Unit.State.ATTACKING
+					_touch.commanding = false
+					cur_mode = "none"
 					_set_status("ENGAGING TARGET"); return
 			"grenade":
 				if sel_unit != null and sel_unit.hp > 0 and wp != Vector3.ZERO:
 					_fire_grenade(sel_unit, wp)
+				_touch.commanding = false
 				cur_mode = "none"; return
 
 		# Context-sensitive smart tap — the primary mobile command path
 		if tapped != null and tapped.team == "player":
-			# Tap allied unit → add/remove from selection
-			_toggle_unit_select(tapped); return
+			# Tap a friendly → switch to it (Shift+click adds/removes on desktop;
+			# the squad bar's long-press adds on touch). Tapping the lone selected
+			# unit again deselects it.
+			if Input.is_key_pressed(KEY_SHIFT):
+				_toggle_unit_select(tapped)
+			elif sel_units.size() == 1 and sel_units[0] == tapped:
+				_deselect()
+			else:
+				_select_unit(tapped)
+			return
 		if tapped != null and tapped.team == "enemy":
 			# Tap enemy → engage all selected units
 			for u in sel_units:
 				var su := u as Unit
 				if su and su.hp > 0: su.state = Unit.State.ATTACKING
+			_touch.commanding = false
 			_set_status("ENGAGING"); return
 		if wp != Vector3.ZERO:
-			# Tap world → garrison or move
+			# Tap world → garrison a capture point / building, else attack-move
+			# (snapped onto nearby cover) so units fight on the way instead of
+			# walking past enemies.
 			var used := false
 			for cp in capture_points:
 				var cp_pos := Vector3(float(cp.x), 0.0, float(cp.z))
@@ -3610,7 +3674,9 @@ func _handle_tap(screen_pos: Vector2) -> void:
 				if tmap[hit_r][hit_c] == TILE_BUILDING:
 					_order_garrison(Vector2i(hit_r, hit_c))
 				else:
-					_issue_move_group(wp)
+					var dest := _snap_to_cover(wp)
+					_issue_attack_move(dest)
+					_spawn_order_marker(dest, dest != wp)
 		return
 
 	# Nothing selected — tap unit to select
@@ -3618,6 +3684,53 @@ func _handle_tap(screen_pos: Vector2) -> void:
 		_select_unit(tapped); return
 
 	_deselect()
+
+## Ground taps within COVER_SNAP_R of a cover tile (passable, next to a building)
+## land on it, so a slightly-off tap still puts the squad behind a wall.
+const COVER_SNAP_R := 2.5
+func _snap_to_cover(wp: Vector3) -> Vector3:
+	var r0 := clampi(int((wp.z + HALF) / TCELL), 0, TG - 1)
+	var c0 := clampi(int((wp.x + HALF) / TCELL), 0, TG - 1)
+	if _tile_is_cover(r0, c0): return wp
+	var span := int(ceil(COVER_SNAP_R / TCELL))
+	var best := wp
+	var best_d := COVER_SNAP_R
+	for dr in range(-span, span + 1):
+		for dc in range(-span, span + 1):
+			var r := r0 + dr; var c := c0 + dc
+			if r < 0 or r >= TG or c < 0 or c >= TG or not _tile_is_cover(r, c): continue
+			var p := Vector3(_tx(c), 0.0, _tz(r))
+			var d := p.distance_to(wp)
+			if d < best_d: best_d = d; best = p
+	return best
+
+func _tile_is_cover(r: int, c: int) -> bool:
+	if tmap[r][c] == TILE_BUILDING or tmap[r][c] == TILE_WATER: return false
+	for ddr: int in [-1, 0, 1]:
+		for ddc: int in [-1, 0, 1]:
+			var nr := r + ddr; var nc := c + ddc
+			if (ddr != 0 or ddc != 0) and nr >= 0 and nr < TG and nc >= 0 and nc < TG and tmap[nr][nc] == TILE_BUILDING:
+				return true
+	return false
+
+## Brief ring where an order landed: green for attack-move, blue when snapped to cover.
+func _spawn_order_marker(pos: Vector3, snapped: bool) -> void:
+	var tm := TorusMesh.new(); tm.inner_radius = 0.55; tm.outer_radius = 0.75
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(0.35, 0.7, 1.0, 0.9) if snapped else Color(0.45, 1.0, 0.45, 0.9)
+	tm.material = mat
+	var mi := MeshInstance3D.new()
+	mi.mesh = tm
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.position = Vector3(pos.x, 0.08, pos.z)
+	add_child(mi)
+	var tw := create_tween().set_ignore_time_scale(true)
+	tw.tween_property(mi, "scale", Vector3(0.4, 1.0, 0.4), 0.6).from(Vector3(1.3, 1.0, 1.3))
+	tw.parallel().tween_property(mat, "albedo_color:a", 0.0, 0.6)
+	tw.tween_callback(mi.queue_free)
+	if snapped: _set_status("ATTACK-MOVING TO COVER")
 
 ## Touch pick: nearest live unit within TOUCH_PICK_PX of the finger on screen,
 ## so the target size stays finger-sized at every zoom level.
@@ -3687,19 +3800,32 @@ func _recall_group(g: int) -> void:
 	_ctrl_groups[g] = alive
 	if alive.is_empty():
 		_set_status("GROUP %d IS EMPTY  |  CTRL+%d TO ASSIGN" % [g, g]); return
-	_deselect()
-	for m in alive:
-		var mu := m as Unit
-		mu.set_selected(true); sel_units.append(mu)
-	sel_unit = alive[0] as Unit
-	cur_mode = "none"
-	_update_unit_info()
+	_select_many(alive, false)
 	var c := Vector3.ZERO
 	for m in alive: c += (m as Unit).global_position
 	c /= float(alive.size())
 	_cam.target = Vector3(c.x, 0.0, c.z)
 	Sounds.play("click", -12.0)
 	_set_status("GROUP %d — %d UNIT(S)" % [g, alive.size()])
+
+## Select exactly these units (squad bar, control groups). Status line optional.
+func _select_many(list: Array, announce: bool = true) -> void:
+	var alive: Array = []
+	for m in list:
+		if is_instance_valid(m) and (m as Unit).hp > 0: alive.append(m)
+	if alive.is_empty(): return
+	_deselect()
+	for m in alive:
+		var mu := m as Unit
+		mu.set_selected(true); sel_units.append(mu)
+	sel_unit = alive[alive.size() - 1] as Unit
+	cur_mode = "none"
+	_touch.commanding = true
+	_update_unit_info()
+	if announce:
+		Sounds.play("click", -12.0)
+		var lbl: String = UNIT_DEFS[sel_unit.kind].name if alive.size() == 1 else "%d UNITS" % alive.size()
+		_set_status("SELECTED: %s  |  TAP GROUND TO ADVANCE, ENEMY TO ENGAGE" % lbl)
 
 func _select_unit(u: Unit) -> void:
 	for s in sel_units:
@@ -3709,11 +3835,13 @@ func _select_unit(u: Unit) -> void:
 	sel_unit = u; sel_unit.set_selected(true)
 	sel_units.append(u)
 	cur_mode = "none"
+	_touch.commanding = true
 	Sounds.play("click", -12.0)
 	_update_unit_info()
-	_set_status("SELECTED: %s  |  TAP TO MOVE OR ATTACK" % UNIT_DEFS[u.kind].name)
+	_set_status("SELECTED: %s  |  TAP GROUND TO ADVANCE, ENEMY TO ENGAGE" % UNIT_DEFS[u.kind].name)
 
 func _deselect() -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	for s in sel_units:
 		var su := s as Unit
 		if su: su.set_selected(false)
@@ -3735,6 +3863,7 @@ func _toggle_unit_select(u: Unit) -> void:
 		sel_units.append(u)
 		sel_unit = u
 		cur_mode = "none"
+		_touch.commanding = true
 		Sounds.play("click", -12.0)
 		_update_unit_info()
 
@@ -3798,6 +3927,7 @@ func _assign_formation(alive: Array, wp: Vector3) -> Array:
 	return result
 
 func _issue_move_group(wp: Vector3) -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	var alive: Array = []
 	for s in sel_units:
 		var su := s as Unit
@@ -4125,6 +4255,7 @@ func _setup_hud() -> void:
 	spb.pressed.connect(func()->void: _toggle_speed())
 	$HUD/TopBar.add_child(spb)
 	_speed_btn = spb
+	_touch.build_ui()   # squad bar, floating cancel, tactical pause
 	# Let the four stat labels shrink (with "…") instead of pushing the buttons off
 	# the right edge on narrow/scaled phone screens
 	for lname in ["ResLabel", "WaveLabel", "KillsLabel", "HQLabel"]:
@@ -4226,6 +4357,7 @@ func _cmd_attack() -> void:
 		_set_status("SELECT A UNIT FIRST")
 
 func _cmd_hold() -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	if not sel_units.is_empty():
 		for u in sel_units:
 			var su := u as Unit
@@ -4237,6 +4369,7 @@ func _cmd_hold() -> void:
 		_set_status("SELECT A UNIT FIRST")
 
 func _use_ability() -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	if sel_unit == null or sel_unit.hp <= 0: return
 	if sel_unit.garrisoned:
 		_exit_garrison(sel_unit)
@@ -4632,6 +4765,10 @@ func _build_settings_panel_ctrl() -> Control:
 	vol_row.add_child(vol_val)
 	vbox.add_child(vol_row)
 
+	# Slow time while a unit is selected / a target is being picked (touch command aid)
+	vbox.add_child(_settings_row("SLOW-MO WHILE COMMANDING", Settings.slowmo_command,
+		func(on: bool)->void: Settings.set_slowmo_command(on)))
+
 	# Graphics quality toggle (hidden on mobile — already on low tier)
 	var on_mobile := OS.has_feature("mobile") or OS.get_name() in ["Android", "iOS"]
 	if not on_mobile:
@@ -4860,6 +4997,7 @@ func _refresh_vet_stars(u: Unit) -> void:
 # ── RETREAT / MORTAR ──────────────────────────────────────────
 
 func _cmd_retreat() -> void:
+	_touch.commanding = false   # an order (or deselect) ends command slow-mo
 	if sel_units.is_empty():
 		_set_status("SELECT UNITS FIRST"); return
 	var hq_pos := Vector3(HQ_X, 0.0, HQ_Z)

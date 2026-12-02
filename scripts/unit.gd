@@ -24,6 +24,7 @@ var path_idx: int     = 0
 var suppression: float = 0.0
 var selected: bool    = false
 var attack_move: bool = false
+var am_halted: bool = false    # attack-move stopped to fight an enemy in range
 var in_cover: bool    = false
 var cover_seek_timer: float = 0.0
 var heal_timer: float = 0.0

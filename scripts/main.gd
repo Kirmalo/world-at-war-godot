@@ -45,7 +45,8 @@ func _ready() -> void:
 	_fade.color.a = 1.0   # start fully black — _do_transition fades in
 	_is_mobile = OS.has_feature("mobile") or OS.get_name() in ["Android", "iOS"]
 	# Dev: `godot --path . -- --autotest` skips the menus and runs a self-playing battle
-	if OS.is_debug_build() and "--autotest" in OS.get_cmdline_user_args():
+	# (`-- --touchtest` does the same, then runs the touch-control self-test instead)
+	if OS.is_debug_build() and ("--autotest" in OS.get_cmdline_user_args() or "--touchtest" in OS.get_cmdline_user_args()):
 		show_generation()
 		return
 	# Dev: `godot --path . -- --uitest` runs campaign/UI checks and screenshots, then quits
