@@ -38,6 +38,9 @@ var _bar_tiles: Dictionary = {}   # "ALL" / kind -> Button
 var _cycle: Dictionary = {}       # kind -> index of the next unit to cycle to
 var _bar_refresh: float = 0.0
 var _fan: Control = null
+var _groups: HBoxContainer = null   # control-group slots G1..G3 above the squad bar
+const GROUP_SLOTS := 3
+const GROUP_SIZE  := Vector2(60, 56)
 var _cancel_btn: Button = null
 var _pause_btn: Button = null
 var _speed_shown: String = ""
@@ -149,10 +152,21 @@ func build_ui() -> void:
 	var bar := VBoxContainer.new()
 	bar.name = "SquadBar"
 	bar.add_theme_constant_override("separation", 6)
-	bar.position = Vector2(12, 104)
+	bar.position = Vector2(12, 104 + GROUP_SIZE.y + 8)
 	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud.add_child(bar)
 	_bar = bar
+	# Control groups G1..G3 above it: tap = recall (or save the selection into an
+	# empty slot), long-press = save the current selection over it. Same groups as 1-3 keys.
+	var gr := HBoxContainer.new()
+	gr.name = "GroupSlots"
+	gr.add_theme_constant_override("separation", 4)
+	gr.position = Vector2(12, 104)
+	gr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	gr.visible = false
+	hud.add_child(gr)
+	_groups = gr
+	for g in range(1, GROUP_SLOTS + 1): _make_group_slot(g)
 	# Floating cancel, right edge mid-height (clear of the minimap and deploy cards)
 	var cb := Button.new()
 	cb.name = "TargetCancelBtn"
@@ -168,6 +182,8 @@ func build_ui() -> void:
 	cb.pressed.connect(func() -> void:
 		Sounds.play("click", -10.0)
 		close_fan()
+		if game._gest.busy():
+			game._gest.close_radial(); game._gest.cancel_drag(); return
 		game._cmd_cancel())
 	hud.add_child(cb)
 	_cancel_btn = cb
@@ -215,10 +231,15 @@ func point_over_hud(pos: Vector2) -> bool:
 	if fan_open():
 		for b in _fan.get_children():
 			if (b as Control).get_global_rect().has_point(pos): return true
+	if _groups:
+		for t in _groups.get_children():
+			if (t as Control).is_visible_in_tree() and (t as Control).get_global_rect().has_point(pos): return true
+	if game._gest and game._gest.over_radial(pos): return true
 	return false
 
 func targeting() -> bool:
-	return game.deploying_kind != "" or game._mortar_mode or game.cur_mode != "none" or fan_open()
+	return game.deploying_kind != "" or game._mortar_mode or game.cur_mode != "none" or fan_open() \
+		or (game._gest != null and game._gest.busy())
 
 # ── Squad bar ────────────────────────────────────────────────────────────────
 
@@ -245,6 +266,7 @@ func _refresh_bar() -> void:
 		if not kinds.is_empty():
 			_bar_tiles["ALL"] = _make_tile("ALL")
 			for k in kinds: _bar_tiles[k] = _make_tile(k)
+	_refresh_groups(not kinds.is_empty())
 	if _bar_tiles.is_empty(): return
 	var total := 0
 	for k in counts: total += int(counts[k])
@@ -318,6 +340,68 @@ func _tile_long_press(key: String) -> void:
 	game._select_many(merged)
 	Input.vibrate_handheld(25)
 
+# ── Control groups ───────────────────────────────────────────────────────────
+
+func _make_group_slot(g: int) -> void:
+	var b := Button.new()
+	b.name = "G%d" % g
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size = GROUP_SIZE
+	b.add_theme_font_size_override("font_size", 15)
+	var held := [false]
+	b.button_down.connect(func() -> void:
+		held[0] = false
+		var t := get_tree().create_timer(LONG_PRESS_SEC, true, false, true)
+		t.timeout.connect(func() -> void:
+			if is_instance_valid(b) and b.is_pressed():
+				held[0] = true
+				group_long_press(g)))
+	b.pressed.connect(func() -> void:
+		if not held[0]: group_tap(g))
+	_groups.add_child(b)
+
+func _group_alive(g: int) -> Array:
+	var out: Array = []
+	for m in game._ctrl_groups.get(g, []):
+		if is_instance_valid(m) and (m as Unit).hp > 0: out.append(m)
+	return out
+
+func _refresh_groups(shown: bool) -> void:
+	if _groups == null: return
+	_groups.visible = shown
+	if not shown: return
+	for g in range(1, GROUP_SLOTS + 1):
+		var b := _groups.get_node_or_null("G%d" % g) as Button
+		if b == null: continue
+		var n := _group_alive(g).size()
+		b.text = "G%d\n%d" % [g, n] if n > 0 else "G%d\n+" % g
+		b.add_theme_color_override("font_color", Color(0.8, 1.0, 0.8) if n > 0 else Color(0.55, 0.62, 0.55))
+		var sel: bool = n > 0 and _all_selected(_group_alive(g))
+		b.modulate = Color(1.35, 1.45, 1.2) if sel else Color(1, 1, 1)
+
+## Tap: recall a saved group; an empty slot saves the current selection.
+func group_tap(g: int) -> void:
+	close_fan()
+	if not _group_alive(g).is_empty():
+		game._recall_group(g)
+	elif not game.sel_units.is_empty():
+		game._assign_group(g)
+		game._set_status("GROUP %d SAVED — TAP G%d TO RECALL, HOLD TO REPLACE" % [g, g])
+	else:
+		game._set_status("SELECT UNITS, THEN TAP G%d TO SAVE THEM AS A GROUP" % g)
+	_refresh_bar()
+
+## Long-press: save the current selection over the slot (empty selection clears it).
+func group_long_press(g: int) -> void:
+	if game.sel_units.is_empty():
+		game._ctrl_groups.erase(g)
+		game._set_status("GROUP %d CLEARED" % g)
+	else:
+		game._assign_group(g)
+		game._set_status("GROUP %d SAVED — %d UNIT(S)" % [g, game.sel_units.size()])
+	Input.vibrate_handheld(25)
+	_refresh_bar()
+
 # ── Per-frame: time scale, cancel visibility, bar refresh ───────────────────
 
 func _process(_delta: float) -> void:
@@ -373,6 +457,113 @@ func _tt(ok: bool, what: String) -> void:
 
 func _frames(n: int) -> void:
 	for _i in n: await get_tree().process_frame
+
+## Quick-cast, control groups, drag-to-deploy/aim and the radial menu.
+func _test_should_haves() -> void:
+	var gest = game._gest
+	game.supplies = 2000
+	# Quick-cast: two militia selected → one press barricades with both
+	var mil := _player_units("militia")
+	game._select_many(mil)
+	_tt(game._quickcast_label() == "BARRICADE ×2", "quick-cast label '%s'" % game._quickcast_label())
+	game._use_ability()
+	_tt((mil[0] as Unit).ability_cooldown > 0.0 and (mil[1] as Unit).ability_cooldown > 0.0, "quick-cast fires for every selected militia")
+	# Control groups: tap an empty slot saves, tap again recalls, long-press replaces
+	_refresh_bar()
+	_tt(_groups.visible and _groups.get_child_count() == GROUP_SLOTS, "group slots shown")
+	group_tap(1)
+	game._deselect()
+	group_tap(1)
+	_tt(game.sel_units.size() == 2, "group slot recalls the saved militia")
+	var med: Unit = _player_units("medic")[0]
+	game._select_unit(med)
+	group_long_press(1)
+	game._deselect()
+	group_tap(1)
+	_tt(game.sel_units.size() == 1 and game.sel_units[0] == med, "long-press replaces the group")
+	_tt(point_over_hud((_groups.get_child(0) as Control).get_global_rect().get_center()), "group slots are HUD")
+	game._deselect()
+	# Camera over the HQ so the deploy zone is on screen
+	game._cam.target = Vector3(game.HQ_X - 3.0, 0.0, game.HQ_Z - 3.0)
+	await _frames(40)
+	var ground: Vector2 = game.camera.unproject_position(Vector3(game.HQ_X - 3.0, 0.0, game.HQ_Z - 3.0))
+	_tt(not point_over_hud(ground), "deploy target is on the map")
+	# Drag-to-deploy from the militia card
+	var card: Control = null
+	for b in game.deploy_panel.get_children():
+		if b is Button and b.has_meta("kind") and str(b.get_meta("kind")) == "militia": card = b
+	var n0 := _player_units().size()
+	var sup0: int = game.supplies
+	gest.begin_press(card.get_global_rect().get_center())
+	gest.drag(card.get_global_rect().get_center() + Vector2(0, -60))
+	gest.drag(ground)
+	_tt(gest.busy() and gest._ring.visible and gest._aim_ok, "deploy drag shows a valid ghost")
+	_tt(gest.release(ground) and _player_units().size() == n0 + 1 and game.supplies == sup0 - 75, "drag-to-deploy places a militia")
+	_tt(game.deploying_kind == "" and not gest.busy(), "deploy drag leaves no mode armed")
+	# Released over the HUD: cancelled, nothing spent
+	sup0 = game.supplies
+	gest.begin_press(card.get_global_rect().get_center())
+	gest.drag(ground)
+	var hud_pt := (_bar_tiles["ALL"] as Control).get_global_rect().get_center()
+	gest.drag(hud_pt)
+	_tt(gest.release(hud_pt) and game.supplies == sup0, "drag released on the HUD cancels")
+	# Drag-to-aim mortar
+	sup0 = game.supplies
+	var mc: Vector2 = game._mortar_btn.get_global_rect().get_center()
+	gest.begin_press(mc)
+	gest.drag(mc + Vector2(0, 80))
+	gest.drag(ground)
+	_tt(gest.release(ground) and game.supplies == sup0 - 60 and not game._mortar_mode, "drag-to-aim mortar fires")
+	# Drag-to-aim grenade from the ability button
+	var gren: Unit = _player_units("grenadier")[0]
+	game._select_unit(gren)
+	await _frames(5)
+	var ac: Vector2 = game._ability_btn.get_global_rect().get_center()
+	gest.begin_press(ac)
+	gest.drag(ac + Vector2(0, -80))
+	gest.drag(ground)
+	_tt(gest.release(ground) and gren.ability_cooldown > 0.0 and game.cur_mode == "none", "drag-to-aim grenade throws")
+	# Radial tests run frozen (tactical pause) so units stay under their screen points
+	toggle_tactical_pause()
+	await _frames(3)
+	# Radial: long-press on empty ground with a selection
+	for off in [Vector2(0, 0), Vector2(-90, 0), Vector2(0, -90), Vector2(-90, -90), Vector2(90, -90), Vector2(-180, 0)]:
+		if candidates(ground + off).is_empty() and not point_over_hud(ground + off):
+			ground = ground + off; break
+	_tt(candidates(ground).is_empty(), "found empty ground for the radial")
+	game._select_many(_player_units("militia"))
+	_tt(gest.open_radial_at(ground) and gest.radial_open(), "long-press on ground opens the radial")
+	var labels: Array = []
+	for b in gest._radial_btns: labels.append((b as Button).text)
+	_tt("ADVANCE" in labels and "MOVE ONLY" in labels and "MORTAR" in labels, "ground radial options %s" % str(labels))
+	_tt(point_over_hud((gest._radial_btns[0] as Control).get_global_rect().get_center()), "radial buttons are HUD")
+	(gest._radial_btns[labels.find("ADVANCE")] as Button).pressed.emit()
+	var all_am := true
+	for u in game.sel_units:
+		if not (u as Unit).attack_move: all_am = false
+	_tt(not gest.radial_open() and all_am, "radial ADVANCE attack-moves the selection")
+	# Radial on a friendly, opened by the real long-press timer, picked by sliding
+	await _frames(5)
+	var mp: Vector2 = game.camera.unproject_position(med.global_position + Vector3(0.0, 0.4, 0.0))
+	game._deselect()
+	gest.arm_long_press(mp)
+	await get_tree().create_timer(0.7, true, false, true).timeout
+	_tt(gest.holding() and game.sel_units.size() == 1 and game.sel_units[0] == med, "holding a friendly selects it and opens the radial")
+	labels.clear()
+	for b in gest._radial_btns: labels.append((b as Button).text)
+	_tt("HOLD" in labels and "RETREAT" in labels, "unit radial options %s" % str(labels))
+	var hold_btn := gest._radial_btns[labels.find("HOLD")] as Control
+	var hp := hold_btn.get_global_rect().get_center()
+	gest.drag(hp)
+	_tt(gest.release(hp) and not gest.radial_open() and med.state == Unit.State.HOLDING, "slide-and-lift picks HOLD")
+	# Lifting in place keeps the menu for a tap; a world tap closes it
+	gest.arm_long_press(mp)
+	await get_tree().create_timer(0.7, true, false, true).timeout
+	gest.release(mp)
+	_tt(gest.radial_open(), "lifting in place keeps the radial open")
+	game._handle_tap(ground)
+	_tt(not gest.radial_open(), "a world tap closes the radial")
+	toggle_tactical_pause()
 
 func self_test() -> void:
 	await _frames(30)
@@ -471,6 +662,7 @@ func self_test() -> void:
 				break
 		if snapped: break
 	_tt(snapped, "ground taps near cover snap onto a cover tile")
+	await _test_should_haves()
 	print("TOUCHTEST: DONE fails=%d" % _tt_fails)
 	Engine.time_scale = 1.0
 	get_tree().quit()
