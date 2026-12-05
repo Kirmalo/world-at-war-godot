@@ -4,6 +4,7 @@ extends Node3D
 const Unit = preload("res://scripts/unit.gd")
 const FogMinimap = preload("res://scripts/game/fog_minimap.gd")
 const TouchCommand = preload("res://scripts/game/touch_command.gd")
+const TouchGestures = preload("res://scripts/game/touch_gestures.gd")
 const CameraController = preload("res://scripts/game/camera_controller.gd")
 const WaveDirector = preload("res://scripts/game/wave_director.gd")
 const PathFinder = preload("res://scripts/game/pathfinder.gd")
@@ -221,6 +222,7 @@ var _cam: CameraController = null
 var _waves: WaveDirector = null
 var _paths: PathFinder = null
 var _touch: TouchCommand = null
+var _gest: TouchGestures = null
 var _touch_on_hud: bool = false   # current single-finger touch began on a HUD control
 
 func _ready() -> void:
@@ -243,6 +245,10 @@ func _ready() -> void:
 	_touch.name = "TouchCommand"
 	_touch.setup(self)
 	add_child(_touch)
+	_gest = TouchGestures.new()
+	_gest.name = "TouchGestures"
+	_gest.setup(self)
+	add_child(_gest)
 	_do_ready_async()
 
 func _do_ready_async() -> void:
@@ -291,7 +297,7 @@ func _do_ready_async() -> void:
 		_start_autotest()
 	elif OS.is_debug_build() and "--touchtest" in OS.get_cmdline_user_args():
 		# Dev: checks the touch command layer in a live battle, prints TOUCHTEST: lines, quits
-		for k in ["militia", "militia", "mg_team", "medic"]:
+		for k in ["militia", "militia", "mg_team", "medic", "grenadier"]:
 			spawn_unit(k, "player", HQ_X - 3.0 + _rng.randf_range(-1.5, 1.5), HQ_Z - 3.0 + _rng.randf_range(-1.5, 1.5))
 		_touch.self_test()
 	elif not FileAccess.file_exists("user://tutorial_done"):
@@ -3450,11 +3456,18 @@ func _input(event: InputEvent) -> void:
 				_touch_on_hud = _touch.point_over_hud(e.position)
 				if _touch_on_hud:
 					_drag_moved = true; _pan_anchor = Vector3.INF
+					_gest.begin_press(e.position)   # deploy card / mortar / grenade can be dragged out
+				else:
+					_gest.arm_long_press(e.position)   # hold still → radial command menu
 			elif _touches.size() == 2:
 				_twist_accum = 0.0; _twisting = false
 				_drag_moved = true   # a second finger means this is a gesture, never a tap
+				_gest.cancel_long_press(); _gest.cancel_drag()
 		else:
-			if _touches.size() == 1 and not _drag_moved:
+			_gest.cancel_long_press()
+			if _touches.size() == 1 and _gest.release(e.position):
+				pass   # a button drag or the radial menu used this lift
+			elif _touches.size() == 1 and not _drag_moved:
 				_handle_tap(e.position)
 			_touch_on_hud = false
 			_touches.erase(e.index)
@@ -3470,10 +3483,15 @@ func _input(event: InputEvent) -> void:
 		_touches_prev[e.index] = _touches.get(e.index, e.position)
 		_touches[e.index]      = e.position
 		if _touches.size() < 2:
+			# Finger dragged out of a deploy card / mortar / grenade button, or sliding
+			# over the radial menu it opened: no pan
+			if (_touch_on_hud or _gest.holding()) and _gest.drag(e.position):
+				return
 			# Single finger — pan, but only once it is clearly a drag (finger jitter
 			# on a high-DPI screen used to turn taps into tiny pans and swallow them)
 			if not _drag_moved and not _touch_on_hud and Vector2(e.position.x - _drag_sx, e.position.y - _drag_sy).length() > TAP_SLOP_PX:
 				_drag_moved = true
+				_gest.cancel_long_press()
 				_pan_anchor = _ground_hit_raw(e.position)
 			if _drag_moved and not _touch_on_hud:
 				# Keep the ground point under the finger: moves 1:1 at every zoom level.
@@ -3535,8 +3553,11 @@ func _input(event: InputEvent) -> void:
 			if e.pressed:
 				_drag_sx=e.position.x; _drag_sy=e.position.y
 				_drag_moved=false; _lmarquee=false
+				if _touch.point_over_hud(e.position): _gest.begin_press(e.position)
 			else:
-				if _lmarquee:
+				if _gest.release(e.position):
+					_drag_moved=false
+				elif _lmarquee:
 					_finish_marquee(e.position); _lmarquee=false; _drag_moved=false
 				elif not _drag_moved:
 					_handle_tap(e.position)
@@ -3561,7 +3582,9 @@ func _input(event: InputEvent) -> void:
 			if e.relative.length()>3.0: _rdrag_moved=true
 		if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
 			_cam.yaw -= e.relative.x * 0.008
-		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and _gest.drag(e.position):
+			_drag_moved = true
+		elif Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 			if not _lmarquee and not _touch.point_over_hud(Vector2(_drag_sx, _drag_sy)):
 				if absf(e.position.x-_drag_sx)>8.0 or absf(e.position.y-_drag_sy)>8.0:
 					_lmarquee=true; _lmarquee_sx=_drag_sx; _lmarquee_sy=_drag_sy
@@ -3574,6 +3597,10 @@ func _input(event: InputEvent) -> void:
 func _handle_tap(screen_pos: Vector2) -> void:
 	if not game_active: return
 	var wp := _ground_hit(screen_pos)
+
+	# A world tap closes an open radial menu (its buttons are HUD)
+	if _gest.radial_open():
+		_gest.close_radial(); return
 
 	# Deploy mode: tap green zone to place
 	if deploying_kind != "":
@@ -3652,12 +3679,7 @@ func _apply_tap(tapped: Unit, wp: Vector3) -> void:
 				_select_unit(tapped)
 			return
 		if tapped != null and tapped.team == "enemy":
-			# Tap enemy → engage all selected units
-			for u in sel_units:
-				var su := u as Unit
-				if su and su.hp > 0: su.state = Unit.State.ATTACKING
-			_touch.commanding = false
-			_set_status("ENGAGING"); return
+			_engage_selected(); return
 		if wp != Vector3.ZERO:
 			# Tap world → garrison a capture point / building, else attack-move
 			# (snapped onto nearby cover) so units fight on the way instead of
@@ -3684,6 +3706,14 @@ func _apply_tap(tapped: Unit, wp: Vector3) -> void:
 		_select_unit(tapped); return
 
 	_deselect()
+
+## Every selected unit engages (tap on an enemy, radial ENGAGE).
+func _engage_selected() -> void:
+	for u in sel_units:
+		var su := u as Unit
+		if su and su.hp > 0: su.state = Unit.State.ATTACKING
+	_touch.commanding = false
+	_set_status("ENGAGING")
 
 ## Ground taps within COVER_SNAP_R of a cover tile (passable, next to a building)
 ## land on it, so a slightly-off tap still puts the squad behind a wall.
@@ -4368,8 +4398,59 @@ func _cmd_hold() -> void:
 	else:
 		_set_status("SELECT A UNIT FIRST")
 
+## Kind whose ability the button / radial casts for the selection ("" if none has one).
+func _quickcast_kind() -> String:
+	if sel_unit != null and is_instance_valid(sel_unit) and sel_unit.hp > 0 \
+			and str(UNIT_DEFS[sel_unit.kind].get("ability", "")) != "":
+		return sel_unit.kind
+	for u in sel_units:
+		var su := u as Unit
+		if su and is_instance_valid(su) and su.hp > 0 and str(UNIT_DEFS[su.kind].get("ability", "")) != "":
+			return su.kind
+	return ""
+
+## Selected units of that kind that can use their ability right now.
+func _quickcast_ready(kind: String) -> Array:
+	var out: Array = []
+	for u in sel_units:
+		var su := u as Unit
+		if su and is_instance_valid(su) and su.hp > 0 and su.kind == kind and not su.garrisoned \
+				and su.ability_cooldown <= 0.0 and not su.overwatch and not su.suppressing:
+			out.append(su)
+	return out
+
+## Ability label for a multi-unit selection, e.g. "BARRICADE ×3" ("" if nobody is ready).
+func _quickcast_label() -> String:
+	if sel_units.size() == 1 and sel_unit != null:
+		if sel_unit.garrisoned: return "EXIT BUILDING"
+		var nm := str(UNIT_DEFS[sel_unit.kind].get("ability", ""))
+		return nm if sel_unit.ability_cooldown <= 0.01 and not sel_unit.overwatch and not sel_unit.suppressing else ""
+	var kind := _quickcast_kind()
+	if kind == "": return ""
+	var n := _quickcast_ready(kind).size()
+	return "%s ×%d" % [UNIT_DEFS[kind].ability, n] if n > 0 else ""
+
 func _use_ability() -> void:
 	_touch.commanding = false   # an order (or deselect) ends command slow-mo
+	if sel_units.size() > 1:
+		# Quick-cast: one press fires the ability of every ready unit of that type
+		var kind := _quickcast_kind()
+		if kind == "": return
+		var ready := _quickcast_ready(kind)
+		if ready.is_empty():
+			_set_status("ABILITY NOT READY"); return
+		if kind == "grenadier":
+			sel_unit = ready[0] as Unit   # one thrower, aimed by tap (or drag the button)
+			_ability_grenadier(sel_unit); return
+		for u in ready:
+			match kind:
+				"militia":   _ability_militia(u as Unit)
+				"sniper":    _ability_sniper(u as Unit)
+				"mg_team":   _ability_mg_team(u as Unit)
+				"medic":     _ability_medic_stim(u as Unit)
+		_set_status("%s ×%d" % [UNIT_DEFS[kind].ability, ready.size()])
+		_update_unit_info()
+		return
 	if sel_unit == null or sel_unit.hp <= 0: return
 	if sel_unit.garrisoned:
 		_exit_garrison(sel_unit)
@@ -4631,7 +4712,13 @@ func _update_unit_info() -> void:
 				_ability_btn.text = ab_name
 				_ability_btn.modulate = Color(0.3, 1.0, 0.43)
 	else:
-		_ability_btn.visible = false
+		# Several selected: one button fires every ready unit of the leading type
+		var qk := _quickcast_kind()
+		_ability_btn.visible = qk != ""
+		if qk != "":
+			var ql := _quickcast_label()
+			_ability_btn.text = ql if ql != "" else "%s (WAIT)" % UNIT_DEFS[qk].ability
+			_ability_btn.modulate = Color(0.3, 1.0, 0.43) if ql != "" else Color(0.55, 0.55, 0.55)
 
 ## Priority constants for _set_status
 const STATUS_INFO     := 0   # 2 s  — routine hints
